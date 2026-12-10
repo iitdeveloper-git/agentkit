@@ -25,6 +25,7 @@ The design works with any AI editor. All logic lives in plain scripts and markdo
 12. Never weaken your own guardrails. Changes to the **enforcement paths** (agent scripts, hooks, CI workflows, CODEOWNERS, `AGENTS.md`, `ecosystem.yaml`) are always High risk, are never auto-merged, and reach the repo only through an **owner script** that the owner reviews and runs (`templates/owner-apply.sh`).
 13. Never self-approve. Override variables are set only by the owner, in the owner's own shell, and every use is logged.
 14. Self-verify every script you hand to the owner (`bash -n`, `shellcheck`, a 2-pass dry run in a clone with no remote) before showing it.
+15. Learn from mistakes: log every mistake you catch in the ledger, read your role's coaching note before each task, and never repeat a mistake that has a coaching item or an automatic check (`references/quality-control.md`).
 
 ## Phases
 
@@ -53,7 +54,7 @@ Build only what the capability profile calls for: don't generate CI workflows, d
 2. **Enforcement**: git hooks, CI gate, and the branch protection and deploy environment settings (apply them, or hand the owner the exact settings).
 3. **Adapters**: one thin config per editor that only calls core scripts (`references/editor-adapters.md`).
 
-You can start from `scripts/scaffold.sh` (it creates the folders and templates without overwriting existing files). Then run the **guardrail self-test** at every level that exists (editor adapter, plain git with no AI involved, and CI on a test PR when there is CI), and run a **dry run** of one small low-risk task end to end. Show the evidence.
+You can start from `scripts/scaffold.sh` (it creates the folders and templates without overwriting existing files). Seed the mistake ledger from what is already known (review comments, failed CI, setup mistakes) and create the initial coaching notes (`references/quality-control.md` §8). Then run the **guardrail self-test** at every level that exists (editor adapter, plain git with no AI involved, and CI on a test PR when there is CI), and run a **dry run** of one small low-risk task end to end. Show the evidence.
 
 ### Phase 4: Execute
 Start only after the owner has merged the bootstrap PR and CI on the integration branch is green. If the baseline is red, the first tasks restore it, without skipping or weakening any check. Run the backlog at the current autonomy level (start at **Level C**). New owner requests come in through the feature intake (`references/feature-intake.md`): the PM researches and debates them, then returns a Feature Decision Brief with a BUILD / LATER / REJECT verdict that the owner can override. Keep costs within budget using `references/token-management.md`. Each batch produces a report with Debates, Waiting-for-owner and metrics sections. Update the Definition of Sellable progress, the lessons log and the decisions log. Stop at any stop condition. When the Definition of Sellable reaches 100%, present a "ready to sell" report. The production launch is always the owner's manual decision.
@@ -65,9 +66,10 @@ Start only after the owner has merged the bootstrap PR and CI on the integration
 - `references/editor-adapters.md`: how to wire Antigravity, Claude Code and other editors
 - `references/capability-profiles.md`: discover what the project has; build, skip or defer each capability; toolkits (DeployKit for GitHub CI); verify targets; autonomy caps (read this first)
 - `references/lessons-from-production.md`: real failure modes and the rules that prevent them (apply each one when its capability exists)
+- `references/quality-control.md`: the mistake ledger, mistake → automatic check, evidence gate, scorecard, circuit breakers, cto coaching notes, upstream learning
 - `references/feature-intake.md`: "I want X" → research → debate → verdict → delivery
 - `references/token-management.md`: model tiers, context hygiene, budgets, usage-limit pause/resume
-- `templates/`: ecosystem.yaml, task file, discussion thread, decision record, Definition of Sellable, role file, feature brief, owner-apply.sh, ADR, weekly tech review
+- `templates/`: ecosystem.yaml, task file, discussion thread, decision record, Definition of Sellable, role file, feature brief, owner-apply.sh, ADR, weekly tech review, coaching note
 - `scripts/scaffold.sh`: creates the skeleton safely (it never overwrites files)
 
 ## Communication

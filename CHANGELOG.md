@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.5.2 — 2026-12-11
+**Agents learn from their mistakes** (`references/quality-control.md`):
+- **Mistake ledger** (`logs/mistakes.jsonl`) with categories (untested output, wrong contract, unsafe shortcut, vacuous check, process violation, scope creep, security, regression). Every caught mistake is logged by whoever catches it.
+- **Mistake → automatic check:** a category that repeats 2+ times must become a lint rule, test, guard rule, CI step or standard. "Be careful" doesn't count.
+- **Early gates:** evidence required before review (including negative tests for new checks), regression test first for bug fixes, a ~300-line diff limit, and a reviewer checklist built from the top mistake categories.
+- **Scorecard** per role/model: first-pass approval, rework, gate fails, escapes, repeats, tokens.
+- **Circuit breakers:** a repeated category → cto root-cause; < 60% first-pass approval → Low-risk work only.
+- **CTO coaching notes** (`templates/coaching-note.md`): specific, evidence-backed, at most 15 items, read at the start of every task and checked by the reviewer; agents can't edit their own notes.
+- **Upstream learning:** generic lessons are drafted as AgentKit proposals, so every project inherits them.
+- Golden rule 15, a tech-review "Agent quality & coaching" section, a `quality` block in `ecosystem.yaml`, ledger backfill at setup, README.
+
 ## v0.5.1 — 2026-12-11
 - **New role: `cto`.** Owns technical direction: ADRs, build-vs-buy, a tech-debt budget (default 20% of each batch), technical feasibility and long-term cost in feature briefs, tie-breaks for engineering debates, a weekly tech review, and cross-repo consistency. It runs weekly and on escalation only (strong model tier). It can't override the owner, approve High-risk work, change enforcement paths or write feature code. For small projects its duties fold into `architect`.
 - Org chart (owner → cto + product-manager → manager → team); the escalation path now splits technical issues (to the cto) from product/scope/cost/security/High-risk issues (to the owner).

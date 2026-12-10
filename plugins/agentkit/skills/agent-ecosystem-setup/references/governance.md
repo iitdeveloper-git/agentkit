@@ -58,6 +58,8 @@ The **capability profile caps autonomy** (`capability-profiles.md` Step 4): Mini
 
 **Automatic downgrade** (one level): rejection rate > 25% over the last 10 tasks, a guardrail incident, 2 consecutive failed dev smoke tests, or a budget overrun. Tell the owner why.
 
+**Quality circuit breakers** (`quality-control.md` §5): the same mistake category twice in a week → cto root-cause + coaching; first-pass approval < 60% over 10 tasks → that agent/model gets Low-risk work only.
+
 **Stop conditions**: budget or maximum run time reached; a task fails 3 times; a High-risk decision is needed; a debate escalates; the Definition of Sellable reaches 100% (present a "ready to sell" report).
 
 **run-loop**: runs headless with the configured runtime, picks the next allowed task, writes a checkpoint after every step, resumes after a crash, a context reset or a usage-limit pause, and enforces the level, the budget and the stop conditions. It refuses to run if the git hooks are missing or not executable. Token handling: `token-management.md`.
@@ -65,6 +67,7 @@ The **capability profile caps autonomy** (`capability-profiles.md` Step 4): Mini
 ## Logging and audit trail
 - `logs/discussions/<task-id>.md`: a chronological thread (`templates/discussion.md`). Agents write to it *while* working. A task without a thread cannot enter review.
 - `docs/agent-ecosystem/decisions.md`: decision records (`templates/decision.md`).
+- `logs/mistakes.jsonl`: the mistake ledger (`quality-control.md`). It feeds the scorecard, the reviewer checklist, circuit breakers and cto coaching notes in `docs/agent-ecosystem/coaching/` (only the cto or the owner may write these).
 - `logs/events.jsonl`: one JSON object per line: `{ts, session_id, runtime, model, agent, repo, task_id, event_type, tool, summary, files, result, tokens_estimate}`. Event types include task_assigned, tool_call, file_changed, test_run, review_verdict, debate_round, guardrail_block, escalation, approval_requested, approved, rejected, deployed, rolled_back.
 - The guardrail log: every block is recorded with its reason. Blocks are never silent.
 - `docs/agent-ecosystem/adr/`: architecture decision records owned by the cto (`templates/adr.md`); `logs/tech-review/<date>.md`: the cto's weekly tech review (`templates/tech-review.md`).

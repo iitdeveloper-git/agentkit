@@ -133,3 +133,14 @@ cto:
   tech_debt_budget_pct: 20     # share of each batch reserved for debt/reliability work
   decides: [technical-debates, adrs, build-vs-buy]
   escalates_to_owner: [product-direction, scope, cost, security-risk, high-risk]
+
+quality:                       # quality-control.md
+  ledger: logs/mistakes.jsonl
+  repeat_threshold: 2          # same category+area -> must become an automatic check
+  max_diff_lines: 300
+  evidence_required: true
+  low_risk_only_below_first_pass: 0.60   # over the last 10 tasks
+  recover_above_first_pass: 0.75
+  coaching_dir: docs/agent-ecosystem/coaching
+  coaching_max_items: 15
+  coaching_retire_after_weeks: 4

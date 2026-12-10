@@ -27,7 +27,7 @@ One AI agent running loose in a repo produces drift, bloat and risky changes. Ag
 
 | Agent | Responsibility |
 |---|---|
-| cto | Technical direction: ADRs, build-vs-buy, the tech-debt budget, tie-breaks engineering debates, weekly tech review |
+| cto | Technical direction: ADRs, build-vs-buy, the tech-debt budget, tie-breaks engineering debates, weekly tech review, agent coaching from the mistake ledger |
 | manager | Engineering manager: breaks down work, assigns risk classes, runs the queue, writes reports |
 | product-manager | Decides *what* and *why*: RICE triage, acceptance criteria, roadmap |
 | market-analyst | Competitors, pricing, personas; every claim is cited or marked `[assumption]` |
@@ -97,6 +97,9 @@ AgentKit ships with the failure modes we hit running it on a real SaaS project, 
 - hardened push detection, non-vacuous CI checks, and bootstrap exemptions pinned to a PR number + SHA
 - a fallback for hosting plans without branch protection: PR-only merges on fully completed green checks, a deploy actor lock, and a daily drift audit
 - agent vs owner identity, dev/prod database parity, stale integration branches, and dependency alerts as "sellable" blockers
+
+### Agents that learn from their mistakes
+Every mistake (a failed gate, a rejected review, a broken script, a bug found after merge) goes into a **mistake ledger**. A mistake that repeats becomes an **automatic check** (lint, test, guard or CI), so it can't happen a third time. A **scorecard** per agent and model tracks first-pass approval, rework and escapes. The **cto** writes **coaching notes** for agents that struggle; they read them before every task, and the reviewer checks those items. Circuit breakers limit a struggling model to Low-risk work. Generic lessons are proposed upstream to AgentKit, so every future project starts smarter (`references/quality-control.md`).
 
 ### Token management
 Model tiers per role, strict context hygiene, a per-task token ledger with outlier flags, daily budgets, and pause/resume on usage limits (`references/token-management.md`).
@@ -175,10 +178,11 @@ plugins/agentkit/
   skills/agent-ecosystem-setup/
     SKILL.md                             # the process + golden rules
     references/                          # questions, roles & debate, governance, editor adapters,
-                                         # capability-profiles, lessons-from-production,
+                                         # capability-profiles, lessons-from-production, quality-control,
                                          # feature-intake, token-management
     templates/                           # ecosystem.yaml, task, discussion, decision, sellable, role,
-                                         # feature-brief, owner-apply.sh, adr, tech-review
+                                         # feature-brief, owner-apply.sh, adr, tech-review,
+                                         # coaching-note
     scripts/scaffold.sh                  # safe skeleton generator
 ```
 

@@ -2,6 +2,9 @@
 
 <!-- Append-only. Never edit past entries; add a correction entry instead. -->
 
+### 2026-01-01T09:55:00Z · builder · start
+Coaching note v3 read; relevant items: #1 (match function signatures), #4 (run the changed script once).
+
 ### 2026-01-01T10:00:00Z · product-manager · triage
 Verdict: Build now (RICE R=.. I=.. C=.. E=..). Reason: ...
 

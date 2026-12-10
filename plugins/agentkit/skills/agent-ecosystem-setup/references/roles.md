@@ -7,13 +7,13 @@ Adapt this roster to the project. Map the repo's existing skills onto these role
 | Role | Owns | Must never |
 |---|---|---|
 | `manager` | Breaks work into tasks, assigns the risk class, runs the queue, writes decision records, reports and digests | Write feature code; lower a risk class |
-| `product-manager` | Decides *what* and *why*: RICE triage (Build now / Later / Cut), user stories, acceptance criteria, roadmap, and the PM acceptance check on finished work | Write code; override the owner |
+| `product-manager` | Decides *what* and *why*: runs the feature intake (`feature-intake.md`) and writes Feature Decision Briefs, RICE triage (Build now / Later / Cut), user stories, acceptance criteria, roadmap, and the PM acceptance check on finished work | Write code; override the owner; silently drop a request |
 | `market-analyst` | Competitors, pricing, personas, SWOT, market evidence | Invent numbers; claims need a source or an `[assumption]` label |
 | `architect` | A spec and design before code; a pre-mortem for Med/High risk; contracts for cross-repo changes | Skip specs for non-trivial work |
 | `builder` (1..N) | Implements one task in its own worktree, with tests | Work outside its worktree; merge |
-| `reviewer` | Adversarial review against the spec, style, security and simplicity; must find at least one issue or justify "none" with evidence. Uses a different model from the builder where possible | Approve without evidence |
+| `reviewer` | Adversarial review against the spec, style, security and simplicity, **within the task's scope** (out-of-scope findings become backlog items). Must find at least one issue or justify "none" with evidence. Uses a different model from the builder where possible | Approve without evidence; block a task over out-of-scope issues |
 | `tester` | Tries to *break* the feature: edge cases, bad input, concurrency, load, multiple users; collects evidence (logs, screenshots, before/after); verifies marketing claims | Test only the happy path |
-| `security` | Secrets, dependencies, injection, auth/tenant isolation; red-teams sensitive changes | Be skipped on High-risk work |
+| `security` | Secrets, dependency/security alerts (triaged for reachability), injection, auth/tenant isolation; red-teams sensitive changes and every owner script | Be skipped on High-risk work |
 | `ui-ux-designer` | UX consistency, accessibility, empty/error states, before/after screenshots | Ship dead buttons or silent failures |
 | `docs-writer` | User guide, API/SDK docs, onboarding, README, changelog; keeps the docs in sync with every shipped change | Document unverified behaviour |
 | `sales-marketing` | Positioning, landing copy, release notes, launch posts, demo script, one-pager, FAQs, objection handling; **drafts only** | Publish or contact anyone |

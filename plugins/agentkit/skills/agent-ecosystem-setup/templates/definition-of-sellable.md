@@ -9,6 +9,8 @@ Progress: 0 / N (0%) — updated by manager after each batch.
 - [ ] S-03 Auth/OIDC flows verified end-to-end on dev
 - [ ] S-04 Tenant isolation verified by tests
 - [ ] S-05 Secret scanning + attribution guards green in CI
+- [ ] S-06 0 open critical/high dependency alerts (or each documented as not reachable)
+- [ ] S-07 Guardrails verified: 3-level self-test green; enforcement paths owner-only; drift audit clean for 7 days
 
 ## Reliability & Scale
 - [ ] R-01 Failure handling (retries/circuit breakers/DLQ) — zero silent loss verified
@@ -16,6 +18,7 @@ Progress: 0 / N (0%) — updated by manager after each batch.
 - [ ] R-03 DB backup + restore drill passed on dev
 - [ ] R-04 Alerting rules defined for key failure modes
 - [ ] R-05 Observability (metrics/traces/logs) on critical paths
+- [ ] R-06 Dev runs the production DB engine; migrations + rollback drill pass on dev
 
 ## Billing & Plans
 - [ ] B-01 Plans/pricing catalog correct

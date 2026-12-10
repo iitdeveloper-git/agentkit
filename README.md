@@ -2,6 +2,8 @@
 
 **Turn any repo into a project run by a governed AI agent team.**
 
+Installable as a plugin in **Claude Code**, **Cursor** and **Google Antigravity**, from one shared skill source.
+
 AgentKit sets up a multi-agent development team in an existing repository. The agents decide which features are worth building, build them, challenge each other's work, test it, deploy it to **dev**, and draft the go-to-market material, while you keep the final say on everything that matters.
 
 AgentKit is editor-agnostic. It works with Google Antigravity, Claude Code, Codex, Cursor, or whatever tool you use next.
@@ -38,6 +40,14 @@ One AI agent running loose in a repo produces drift, bloat and risky changes. Ag
 | sales-marketing | Positioning, landing copy, launch drafts (drafts only, never published) |
 | deployer | Dev-only deploys, smoke tests, rollback |
 
+## Your job once it runs: say what you want
+
+```
+/feature Customers want delivery reports on WhatsApp
+```
+The **product-manager** researches the request with the market analyst, architect, security and sales agents. They debate it (with evidence, for at most 2 rounds), and you get a one-page **Feature Decision Brief** with a verdict:
+**BUILD** (backlog tasks are created and delivered end to end), **LATER** or **REJECT** (with a cheaper alternative where one exists). You can always override the verdict.
+
 ## How it works
 
 ```
@@ -54,10 +64,20 @@ Each phase stops and waits for your approval.
 2. **Enforcement**: git hooks + CI + branch protection. These work no matter which editor, agent or person wrote the code.
 3. **Adapters**: thin configs for each editor that only call the core scripts.
 
+### Built-in lessons from production
+AgentKit ships with the failure modes we hit running it on a real SaaS project, together with the rules that prevent them (`references/lessons-from-production.md`):
+- agents can't weaken or self-approve their own guardrails; enforcement changes reach the repo only through reviewed **owner scripts** (a self-verified template is included)
+- hardened push detection, non-vacuous CI checks, and bootstrap exemptions pinned to a PR number + SHA
+- a fallback for hosting plans without branch protection: PR-only merges on fully completed green checks, a deploy actor lock, and a daily drift audit
+- agent vs owner identity, dev/prod database parity, stale integration branches, and dependency alerts as "sellable" blockers
+
+### Token management
+Model tiers per role, strict context hygiene, a per-task token ledger with outlier flags, daily budgets, and pause/resume on usage limits (`references/token-management.md`).
+
 ### Autonomy levels
 - **C (start)**: low-risk work (tests, docs, small fixes) ships to dev automatically. Everything else waits for you.
-- **B (earned)**: medium-risk work goes into one batch approval per day, and night runs are allowed. Promotion happens only with your approval, after ≥ 20 tasks, ≤ 15% rejections and zero incidents.
-- **High-risk** work (auth, payments, data, secrets, deploy workflows, scope changes) is always manual.
+- **B (earned)**: medium-risk work goes into one batch approval per day, and night runs are allowed. Promotion happens only with your approval, after ≥ 20 tasks, ≤ 15% rejections, zero incidents, and a separate bot account for the agents.
+- **High-risk** work (auth, payments, data, secrets, deploy workflows, scope changes, and any change to the agents' own guardrails) is always manual.
 
 ## Install
 
@@ -75,8 +95,29 @@ The skill is then available as `/agentkit:agent-ecosystem-setup`. To update late
 
 > The repo is currently private, so only people with access to it can install the plugin.
 
-### Antigravity / other editors with skill support
-Copy `plugins/agentkit/skills/agent-ecosystem-setup` into your editor's skills folder (check your editor's docs for the location).
+### Cursor
+AgentKit ships a Cursor plugin manifest (`.cursor-plugin/plugin.json`) and a marketplace file (`.cursor-plugin/marketplace.json`).
+
+- **From the repo (local plugin):**
+  ```bash
+  git clone https://github.com/iitdeveloper-git/agentkit
+  mkdir -p ~/.cursor/plugins/local
+  cp -r agentkit/plugins/agentkit ~/.cursor/plugins/local/agentkit
+  ```
+  Restart Cursor. The `agent-ecosystem-setup` skill then shows up in the agent.
+- **Team marketplace:** a Cursor team admin can add this repo to the team marketplace (Dashboard → Plugins).
+
+### Google Antigravity
+AgentKit ships an Antigravity manifest (`.antigravity-plugin/plugin.json`).
+
+```bash
+git clone https://github.com/iitdeveloper-git/agentkit
+agy plugin validate ./agentkit/plugins/agentkit
+agy plugin install ./agentkit/plugins/agentkit
+```
+Or copy `plugins/agentkit` into `.agents/plugins/` (one workspace) or `~/.gemini/config/plugins/` (all workspaces).
+
+> Antigravity and Cursor support is **beta**. The manifests follow each editor's published format, but please report any install issue.
 
 ### Any other AI tool
 Point the agent at the skill directly:
@@ -97,21 +138,31 @@ bash path/to/agent-ecosystem-setup/scripts/scaffold.sh             # create
 ## Repository layout
 
 ```
-.claude-plugin/marketplace.json          # marketplace "iitdeveloper"
+.claude-plugin/marketplace.json          # Claude Code marketplace "iitdeveloper"
+.cursor-plugin/marketplace.json          # Cursor marketplace "iitdeveloper"
+scripts/check-manifests.sh               # keeps all manifests on the same name/version
 plugins/agentkit/
-  .claude-plugin/plugin.json             # plugin "agentkit"
+  .claude-plugin/plugin.json             # Claude Code manifest
+  .cursor-plugin/plugin.json             # Cursor manifest
+  .antigravity-plugin/plugin.json        # Antigravity manifest
   skills/agent-ecosystem-setup/
     SKILL.md                             # the process + golden rules
-    references/                          # question bank, roles & debate, governance, editor adapters
-    templates/                           # ecosystem.yaml, task, discussion, decision, sellable, role
+    references/                          # questions, roles & debate, governance, editor adapters,
+                                         # lessons-from-production, feature-intake, token-management
+    templates/                           # ecosystem.yaml, task, discussion, decision, sellable, role,
+                                         # feature-brief, owner-apply.sh
     scripts/scaffold.sh                  # safe skeleton generator
 ```
 
 ## Roadmap
-- [ ] Reference implementations of the core scripts (guard-check, log-event, gate, run-loop, dashboard), extracted from a production project
+- [x] Production lessons, feature intake, token management, and an owner-script template (v0.4)
+- [ ] Reference implementations of the core scripts (guard-check, log-event, gate, run-loop, drift-audit, dashboard), extracted from a production project
 - [ ] Ready-made adapters for Antigravity and Claude Code
 - [ ] An `install-hooks` script and CI templates (GitHub Actions)
 - [ ] A multi-project portfolio manager
+
+## Releasing
+Bump `version` in all three plugin manifests, run `bash scripts/check-manifests.sh` and `claude plugin validate .`, and update `CHANGELOG.md`.
 
 ## License
 Apache License 2.0. See [LICENSE](LICENSE).

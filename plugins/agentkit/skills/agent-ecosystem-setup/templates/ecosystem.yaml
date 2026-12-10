@@ -3,7 +3,22 @@
 project:
   name: my-project            # used in logs/reports only
   default_branch: main
-  integration_branch: dev     # agents merge here, never into main
+  integration_branch: dev     # agents merge here (via PR only), never into main
+
+owner:                        # only this identity may change enforcement paths
+  github_user: your-github-login
+  git_name: Your Name
+  git_email: you@example.com
+
+agent_identity:               # set per task worktree by scripts/agents/worktree
+  git_name: Org Agent
+  git_email: agent@example.com
+  gh_token_env: ""            # e.g. AGENT_GH_TOKEN for a bot account (required for Level B)
+
+hosting:
+  provider: github
+  branch_protection_available: true   # false on e.g. GitHub Free + private repo -> use compensating controls
+  deploy_actor_lock: true             # authorize job: actor & triggering_actor == owner
 
 repos:                        # this repo + related repos agents may touch
   - name: my-project
@@ -25,6 +40,16 @@ commands:                     # what the gate / deploy scripts run
   rollback_dev: "scripts/agents/rollback-dev"
 
 guardrails:
+  enforcement_paths:          # High risk always; never auto-merged; changed only via owner scripts
+    - scripts/agents/
+    - .git/hooks/
+    - .agents/hooks.json
+    - .claude/settings.json
+    - .github/workflows/
+    - .github/CODEOWNERS
+    - AGENTS.md
+    - ecosystem.yaml
+  protected_branches: [main, dev]
   protected_paths: [".env", ".env.*", "**/secrets/**", "**/*.pem", "**/*.key"]
   blocked_commands:
     - "git push * main"
@@ -36,13 +61,37 @@ guardrails:
 autonomy:
   level: C                    # C -> B needs owner approval; A = everything manual
   max_parallel_builders: 3
-  promotion: {min_tasks: 20, max_rejection_rate: 0.15, stable_test_runs: 5}
+  promotion: {min_tasks: 20, max_rejection_rate: 0.15, stable_test_runs: 5, requires_bot_account: true}
   downgrade: {rejection_rate_over_last_10: 0.25, failed_smoke_in_a_row: 2}
   max_retries_per_task: 3
 
 budget:
   daily_usd_soft_cap: 10
   max_run_hours_per_night: 3
+  outlier_factor: 3            # flag tasks using > 3x the median tokens for their size
+  max_debate_rounds: 2
+
+models:                        # tiers per role; concrete model ids are config (see token-management.md)
+  tiers:
+    fast: ""                   # cheap/fast model id
+    default: ""
+    strong: ""
+  roles:
+    manager: fast
+    docs-writer: fast
+    sales-marketing: fast
+    product-manager: default
+    market-analyst: default
+    tester: default
+    builder_low: default
+    builder_medium_high: strong
+    architect: strong
+    reviewer: strong           # prefer a different vendor/runtime than the builder
+    security: strong
+
+intake:
+  folder: tasks/intake
+  brief_timebox_sessions: 1
 
 review:
   builder_runtime: antigravity   # antigravity | claude | codex | cursor | ...

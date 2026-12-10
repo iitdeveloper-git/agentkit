@@ -3,6 +3,8 @@
 Progress: 0 / N (0%) — updated by manager after each batch.
 "Sellable" = ready for the owner to launch. The production launch is always the owner's manual decision.
 
+> Tailor this to the project: delete the items whose capability the owner skipped (for example billing for a free library, or E2E for a CLI), and add type-specific items (for example "package installs cleanly on supported versions" for a library). Every remaining item must be verifiable.
+
 ## Security & Auth
 - [ ] S-01 Zero open critical/high security findings
 - [ ] S-02 Secret rotation mechanism implemented; leaked keys rotated (by owner)

@@ -1,11 +1,11 @@
 ---
 name: agent-ecosystem-setup
-description: Set up a governed, editor-agnostic multi-agent development ecosystem (manager, PM, market analyst, architect, builders, reviewer, tester, security, UI/UX, docs, sales-marketing, deployer) in an existing repo, with guardrails, debate protocol, full logging, graduated autonomy and dev deployment, to drive the project to a sellable state. Use when the user asks to set up an agent team, an agent ecosystem, or autonomous agents to finish or run their project.
+description: Set up a governed, editor-agnostic multi-agent development ecosystem (manager, PM, market analyst, architect, builders, reviewer, tester, security, UI/UX, docs, sales-marketing, deployer) in an existing repo, with guardrails, debate protocol, full logging and graduated autonomy, adapted to whatever the project actually has (CI, tests, hosting, deploy target) via capability profiles, to drive the project to a sellable state. Use when the user asks to set up an agent team, an agent ecosystem, or autonomous agents to finish or run their project.
 ---
 
 # Agent Ecosystem Setup
 
-This skill turns an existing repository into a project run by a governed team of AI agents. The agents decide what is worth building, build it, challenge each other, test it, deploy it to **dev**, and prepare go-to-market drafts, while the human owner keeps final control.
+This skill turns an existing repository into a project run by a governed team of AI agents. The agents decide what is worth building, build it, challenge each other, test it, prove it works on a safe **verify target** (e.g. a dev environment, a package install test or an emulator, depending on the project), and prepare go-to-market drafts, while the human owner keeps final control.
 
 The design works with any AI editor. All logic lives in plain scripts and markdown inside the repo, and thin adapters connect Antigravity, Claude Code, Cursor, Codex or any other tool.
 
@@ -13,7 +13,7 @@ The design works with any AI editor. All logic lives in plain scripts and markdo
 
 1. Work in phases, **strictly in order**. Stop at the end of each phase and wait for the owner's approval.
 2. Phase 0 is read-only. Do not modify anything before the owner has answered the Phase 1 questions and approved the Phase 2 plan.
-3. Never deploy to production or UAT. The ecosystem deploys to **dev only**.
+3. Never deploy to production or UAT, and never publish to real release channels. Changes are verified only on the safe **verify target** chosen for the project (`references/capability-profiles.md`).
 4. Never read, print, log or commit secrets. Ask the owner how secrets are provided.
 5. Never delete code, branches, worktrees or data without listing each item and getting an explicit yes for it.
 6. Never touch the owner's uncommitted work. Each task gets its own branch and git worktree.
@@ -29,13 +29,14 @@ The design works with any AI editor. All logic lives in plain scripts and markdo
 ## Phases
 
 ### Phase 0: Assess (read-only)
-Read `references/lessons-from-production.md` first: it lists the failure modes to design against. Then map the stack, docs, test setup (run the tests and record the baseline), build/deploy setup (env var names only), git state (branches, worktrees, uncommitted changes), existing agent configs and skills, and related repos (shared auth/IAM, SDKs, infra). Output a short **Repo Assessment**: what the project is, the stack, done/half-done/missing work, the test baseline, deploy status, risks.
+Read `references/capability-profiles.md` and `references/lessons-from-production.md` first. Discover the project's **capabilities** (project type, VCS hosting, CI, tests, quality and security tools, verify target, environments, data, related repos, AI runtimes, team) as present / partial / absent, with evidence. Don't assume GitHub, CI, E2E tests or a dev environment exist. Then map the stack, docs, test setup (run the tests and record the baseline), build/deploy setup (env var names only), git state (branches, worktrees, uncommitted changes), existing agent configs and skills, and related repos (shared auth/IAM, SDKs, infra). Output a short **Repo Assessment**: what the project is, the stack, done/half-done/missing work, the test baseline, deploy status, risks.
 
 ### Phase 1: Ask
-Ask the question bank in `references/questions.md` in **one numbered batch**, with a suggested default for every question, so the owner can reply "default". Ask only what the code cannot answer. Follow up on unclear answers about costly or irreversible choices.
+For every absent or partial capability, ask whether to **build it** (a setup task; prefer a reusable toolkit such as DeployKit for GitHub CI), **skip it** (work without it, with capped autonomy) or do it **later** (section K). Ask the question bank in `references/questions.md` in **one numbered batch**, with a suggested default for every question, so the owner can reply "default". Ask only what the code cannot answer. Follow up on unclear answers about costly or irreversible choices.
 
 ### Phase 2: Plan (docs only)
 Write `docs/agent-ecosystem/PLAN.md` and show a summary. It must include:
+- The **capability profile** (Minimal / Standard / Full), the capability table with the owner's build/skip/later decisions, the chosen verify target and toolkits, and the resulting autonomy cap
 - The agent roster, reusing existing skills: `references/roles.md`
 - The task flow, the debate protocol and the pre-mortem: `references/roles.md`
 - Guardrails, risk classes, autonomy levels and logging: `references/governance.md`
@@ -46,12 +47,12 @@ Write `docs/agent-ecosystem/PLAN.md` and show a summary. It must include:
 - An impact check for related repos (shared services must stay generic, with versioned contracts).
 
 ### Phase 3: Build (on branch `chore/agent-ecosystem`)
-Build the three layers in `references/governance.md`:
+Build only what the capability profile calls for: don't generate CI workflows, deploy scripts, E2E jobs or drift audits for capabilities the owner skipped. Build the three layers in `references/governance.md`:
 1. **Core**: `AGENTS.md`, `docs/agent-ecosystem/roles/*.md`, `scripts/agents/*`, `tasks/`, `logs/`, and `ecosystem.yaml` (all project-specific settings live there; no hardcoded project names anywhere else).
 2. **Enforcement**: git hooks, CI gate, and the branch protection and deploy environment settings (apply them, or hand the owner the exact settings).
 3. **Adapters**: one thin config per editor that only calls core scripts (`references/editor-adapters.md`).
 
-You can start from `scripts/scaffold.sh` (it creates the folders and templates without overwriting existing files). Then run the **3-level guardrail self-test** (editor adapter, plain git with no AI involved, CI on a test PR), and run a **dry run** of one small low-risk task end to end. Show the evidence.
+You can start from `scripts/scaffold.sh` (it creates the folders and templates without overwriting existing files). Then run the **guardrail self-test** at every level that exists (editor adapter, plain git with no AI involved, and CI on a test PR when there is CI), and run a **dry run** of one small low-risk task end to end. Show the evidence.
 
 ### Phase 4: Execute
 Start only after the owner has merged the bootstrap PR and CI on the integration branch is green. If the baseline is red, the first tasks restore it, without skipping or weakening any check. Run the backlog at the current autonomy level (start at **Level C**). New owner requests come in through the feature intake (`references/feature-intake.md`): the PM researches and debates them, then returns a Feature Decision Brief with a BUILD / LATER / REJECT verdict that the owner can override. Keep costs within budget using `references/token-management.md`. Each batch produces a report with Debates, Waiting-for-owner and metrics sections. Update the Definition of Sellable progress, the lessons log and the decisions log. Stop at any stop condition. When the Definition of Sellable reaches 100%, present a "ready to sell" report. The production launch is always the owner's manual decision.
@@ -61,7 +62,8 @@ Start only after the owner has merged the bootstrap PR and CI on the integration
 - `references/roles.md`: the agent roster, the task flow, the debate protocol
 - `references/governance.md`: the 3 layers, guardrails, risk classes, autonomy levels, logging, stop conditions
 - `references/editor-adapters.md`: how to wire Antigravity, Claude Code and other editors
-- `references/lessons-from-production.md`: real failure modes and the rules that prevent them (read this first)
+- `references/capability-profiles.md`: discover what the project has; build, skip or defer each capability; toolkits (DeployKit for GitHub CI); verify targets; autonomy caps (read this first)
+- `references/lessons-from-production.md`: real failure modes and the rules that prevent them (apply each one when its capability exists)
 - `references/feature-intake.md`: "I want X" → research → debate → verdict → delivery
 - `references/token-management.md`: model tiers, context hygiene, budgets, usage-limit pause/resume
 - `templates/`: ecosystem.yaml, task file, discussion thread, decision record, Definition of Sellable, role file, feature brief, owner-apply.sh

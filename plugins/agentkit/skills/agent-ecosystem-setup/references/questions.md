@@ -61,3 +61,14 @@ Ask all of these in one numbered batch, grouped by letter. Give a suggested defa
 38. Does dev run the same database engine as production? If not, add a task to switch it early.
 39. What are the exact deploy workflow file names in each repo?
 40. What is the state of the latest default-branch CI run? Which checks fail and why (new CVEs, infra flakes, real bugs)? Is there a nightly scheduled run?
+
+## K. Capabilities (ask for each one that is absent or partial)
+For each item, offer **build / skip / later** with a recommendation, and state what skipping costs in autonomy (`capability-profiles.md`).
+41. Project type(s) in this repo (web app, API, library, CLI, mobile, desktop, data/ML, infra, docs)?
+42. Git: is the repo hosted (GitHub/GitLab/Bitbucket/other) or local-only? If there's no git, may I `git init` and commit the current state first?
+43. CI: none / existing (which)? If none, should agents set it up? Default for GitHub: DeployKit reusable workflows pinned to a release or SHA; otherwise the host's native CI. Or work with local gates only?
+44. Tests: what exists, and what is the minimum safety net before any auto-merge (default: tests covering the changed area)? Should agents add a test baseline first?
+45. Verify target: where can a change safely be proven to work (dev environment, package install test, emulator, sample dataset, sandbox `plan`, docs preview, or none)?
+46. Security tooling: which scanners exist? (Local secret scanning is always installed.) Add a dependency audit / container scan (e.g. DeployKit `security-scan`)?
+47. Which of the go-to-market, legal and market-analysis roles do you want for this project (default: all for products; none for internal tools/libraries)?
+48. Notifications: should approvals, failures and digests also be sent to a channel (e.g. Telegram/Slack via DeployKit `notify`)? The owner configures the secrets.

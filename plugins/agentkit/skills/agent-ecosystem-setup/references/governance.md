@@ -6,7 +6,7 @@
 - `AGENTS.md`: universal rules, roles, task flow, risk classes, autonomy levels.
 - `docs/agent-ecosystem/`: `PLAN.md`, `roles/*.md`, `decisions.md`, `lessons.md`, `ADDING_A_NEW_EDITOR.md`, `EXTRACTION_NOTES.md`.
 - `scripts/agents/`: plain shell/Python scripts with a stable CLI. They read `ecosystem.yaml`:
-  `guard-check`, `log-event`, `gate`, `deploy-dev`, `rollback-dev`, `worktree` (create/cleanup; sets the agent git identity), `run-task`, `review-task`, `status-report`, `search-logs`, `build-dashboard`, `run-loop`, `install-hooks`, `drift-audit`.
+  `guard-check`, `log-event`, `gate`, `verify` (the configured verify target; e.g. `deploy-dev` + smoke tests), `rollback` (where applicable), `worktree` (create/cleanup; sets the agent git identity), `run-task`, `review-task`, `status-report`, `search-logs`, `build-dashboard`, `run-loop`, `install-hooks`, `drift-audit`.
 - `tasks/{backlog,in-progress,review,waiting-owner,done}/`: one markdown file per task (`templates/task.md`).
 - `logs/`: discussions, events and digests.
 - `ecosystem.yaml`: **all** project-specific settings (`templates/ecosystem.yaml`). No other file may hardcode project names, paths or commands.
@@ -16,7 +16,7 @@
   - pre-commit: secret scan, forbidden paths, fast lint
   - commit-msg: naming and attribution rules
   - pre-push: block pushes to protected branches, run the fast gate
-- CI: the full gate + guard checks on every PR, whoever wrote the code.
+- CI (when the project has it or the owner chose to build it, preferably from a reusable toolkit such as DeployKit for GitHub): the full gate + guard checks on every PR, whoever wrote the code. **Without CI**, the full local gate in a clean worktree is the merge condition, and autonomy is capped (`capability-profiles.md`).
 - CI must never pass vacuously: full history (`fetch-depth: 0`), commits from `base.sha..head.sha`, and a failure when files changed but 0 commits/files were examined. Commits that touch enforcement paths must carry the owner's git identity.
 - Hosting settings: branch protection on main (and dev if suitable), required checks, required CODEOWNERS review, no direct pushes, and prod/UAT deploy workflows behind environments with required human reviewers. If the agent cannot apply these, it gives the owner the exact settings.
 - **If the plan doesn't offer these** (e.g. private repos on a free plan): record Layer 2 as "partial", then add the compensating controls in `lessons-from-production.md` §5: PR-only auto-merge on fully completed green checks, a deploy actor lock, and a daily drift audit.
@@ -48,6 +48,7 @@ The **enforcement paths** are `scripts/agents/`, `.git/hooks/`, editor hook/sett
 When unsure, choose the higher class.
 
 ## Autonomy levels
+The **capability profile caps autonomy** (`capability-profiles.md` Step 4): Minimal → Level A until a test baseline exists; no tests covering a change → no auto-merge; no CI → no Level B.
 - **Start condition:** Phase 4 (and any merge) begins only after the owner has merged the bootstrap PR and the integration branch has a green CI baseline (`lessons-from-production.md` §11–12).
 - **Level C (the start)**: Low-risk tasks auto-merge to dev (via a PR, only when every check is completed and green) and auto-deploy to dev after passing the full gate. Medium and High risk tasks wait for the owner.
 - **Level B**: Low is automatic; Medium gets one batch approval per day; night runs are allowed; High waits for the owner per item.

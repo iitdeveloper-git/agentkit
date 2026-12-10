@@ -7,7 +7,7 @@ Each adapter is configuration only. Every check, log write or action calls a Lay
 2. A **post-action hook** → `scripts/agents/log-event` (it logs tool calls and file changes).
 3. **Session start/stop** → `log-event` (records the session ID and runtime so transcripts can be found later).
 4. **Role definitions**, each pointing at `docs/agent-ecosystem/roles/<role>.md`.
-5. **Workflows/commands** for the task flow: `/triage`, `/spec`, `/build-task`, `/review`, `/test-task`, `/deploy-dev`, `/daily-digest`, each of which calls `run-task` / `review-task` / `deploy-dev` / `status-report`.
+5. **Workflows/commands** for the task flow: `/triage`, `/spec`, `/build-task`, `/review`, `/test-task`, `/verify`, `/feature`, `/daily-digest`, each of which calls `run-task` / `review-task` / `verify` / `status-report`.
 6. **Permissions** that mirror the guardrails (deny lists for protected paths and commands).
 
 ## Known editors (verify the details against current docs)

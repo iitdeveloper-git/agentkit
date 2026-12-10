@@ -15,8 +15,29 @@ agent_identity:               # set per task worktree by scripts/agents/worktree
   git_email: agent@example.com
   gh_token_env: ""            # e.g. AGENT_GH_TOKEN for a bot account (required for Level B)
 
+profile: standard            # minimal | standard | full  (capability-profiles.md)
+
+capabilities:                 # present | partial | absent, plus the owner's decision: build | skip | later
+  project_types: [web-app]    # web-app | api | library | cli | mobile | desktop | data | infra | docs
+  vcs_hosting: {state: present, provider: github}
+  ci: {state: present, system: github-actions}
+  tests: {unit: present, integration: partial, e2e: absent, decision_e2e: later}
+  quality_tools: {state: present}
+  security_tools: {secret_scan: present, dependency_audit: present, sast: absent}
+  verify_target:
+    kind: dev-env             # dev-env | package-install | cli-smoke | emulator | sample-data | sandbox-plan | docs-preview | none
+    command: "scripts/agents/verify"
+  database: {engine: postgres, dev_matches_prod: true}
+
+toolkits:                     # preferred reusable toolkits when the owner chooses "build it"
+  ci: deploykit               # GitHub: iitdeveloper-git/deploykit reusable workflows | native | <owner's choice>
+  ci_ref: v1                  # pin to a release tag or, better, a full commit SHA
+  notify: none                # none | deploykit-notify (telegram/slack/teams/discord/webhook; secrets set by owner)
+
+roles_enabled: [manager, product-manager, market-analyst, architect, builder, reviewer, tester, security, ui-ux-designer, docs-writer, sales-marketing, verifier]
+
 hosting:
-  provider: github
+  provider: github            # github | gitlab | bitbucket | azure | self-hosted | none
   branch_protection_available: true   # false on e.g. GitHub Free + private repo -> use compensating controls
   deploy_actor_lock: true             # authorize job: actor & triggering_actor == owner
 
@@ -35,9 +56,8 @@ commands:                     # what the gate / deploy scripts run
   lint: "ruff check ."
   typecheck: "mypy ."
   build: ""
-  deploy_dev: "docker compose -f deploy/compose.local.yaml up -d --build"
-  smoke_dev: "curl -fsS http://localhost:5001/health"
-  rollback_dev: "scripts/agents/rollback-dev"
+  verify: "docker compose -f deploy/compose.local.yaml up -d --build && curl -fsS http://localhost:5001/health"   # per verify_target; empty = none
+  rollback: ""                # empty when the target has no rollback
 
 guardrails:
   enforcement_paths:          # High risk always; never auto-merged; changed only via owner scripts

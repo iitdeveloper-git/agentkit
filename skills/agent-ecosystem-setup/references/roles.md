@@ -1,0 +1,44 @@
+# Agent roster, task flow and debate protocol
+
+Adapt this roster to the project. Map the repo's existing skills onto these roles instead of duplicating them. Each role gets a tool-neutral file at `docs/agent-ecosystem/roles/<role>.md` (use `templates/role.md`).
+
+## Roster
+
+| Role | Owns | Must never |
+|---|---|---|
+| `manager` | Breaks work into tasks, assigns the risk class, runs the queue, writes decision records, reports and digests | Write feature code; lower a risk class |
+| `product-manager` | Decides *what* and *why*: RICE triage (Build now / Later / Cut), user stories, acceptance criteria, roadmap, and the PM acceptance check on finished work | Write code; override the owner |
+| `market-analyst` | Competitors, pricing, personas, SWOT, market evidence | Invent numbers; claims need a source or an `[assumption]` label |
+| `architect` | A spec and design before code; a pre-mortem for Med/High risk; contracts for cross-repo changes | Skip specs for non-trivial work |
+| `builder` (1..N) | Implements one task in its own worktree, with tests | Work outside its worktree; merge |
+| `reviewer` | Adversarial review against the spec, style, security and simplicity; must find at least one issue or justify "none" with evidence. Uses a different model from the builder where possible | Approve without evidence |
+| `tester` | Tries to *break* the feature: edge cases, bad input, concurrency, load, multiple users; collects evidence (logs, screenshots, before/after); verifies marketing claims | Test only the happy path |
+| `security` | Secrets, dependencies, injection, auth/tenant isolation; red-teams sensitive changes | Be skipped on High-risk work |
+| `ui-ux-designer` | UX consistency, accessibility, empty/error states, before/after screenshots | Ship dead buttons or silent failures |
+| `docs-writer` | User guide, API/SDK docs, onboarding, README, changelog; keeps the docs in sync with every shipped change | Document unverified behaviour |
+| `sales-marketing` | Positioning, landing copy, release notes, launch posts, demo script, one-pager, FAQs, objection handling; **drafts only** | Publish or contact anyone |
+| `deployer` | Deploys to dev, runs smoke tests, verifies rollback | Touch UAT/prod |
+
+## Task flow
+
+idea → PM triage (Build now / Later / Cut) → spec + acceptance criteria (+ pre-mortem for Med/High) → build (worktree) → review + security + UI/UX → test & evidence → PM acceptance → autonomy gate → merge to dev → dev deploy + smoke test → docs + release notes + marketing drafts → done
+
+On failure: return the task to the builder with the findings. After 3 failed attempts, stop the task and escalate to the owner with an analysis.
+
+## Debate protocol (healthy conflict)
+
+Mandatory challenge pairings:
+- market-analyst vs product-manager: "Is this backed by evidence, or is it opinion?"
+- product-manager vs architect/builder: "Is the value worth the effort? Is there a simpler version?"
+- reviewer vs builder: an adversarial review
+- tester vs builder: break it
+- security vs everyone: red-team sensitive work
+- sales-marketing vs product-manager: "Can we sell this in one sentence?"
+
+Rules:
+1. Objections need evidence (code, a test result, data, a source, a user scenario). Opinion-only objections are dropped.
+2. Before rebutting, steelman the other side's strongest point.
+3. Allow at most **2 rounds** per disagreement. Then the manager writes a decision record (`templates/decision.md`).
+4. If a disagreement about scope, product direction, cost or security is still unresolved, escalate it to the owner. Once the owner decides, everyone commits to that decision.
+5. Before every Med/High feature, run a pre-mortem: each agent writes one way the feature could fail, and the spec must address the top risks.
+6. Every batch report includes a **Debates** section: what was challenged, what changed as a result, and what awaits the owner.

@@ -1,0 +1,62 @@
+# Governance: layers, guardrails, autonomy, logging
+
+## The three layers (editor-agnostic design)
+
+**Layer 1: Core (the source of truth)**
+- `AGENTS.md`: universal rules, roles, task flow, risk classes, autonomy levels.
+- `docs/agent-ecosystem/`: `PLAN.md`, `roles/*.md`, `decisions.md`, `lessons.md`, `ADDING_A_NEW_EDITOR.md`, `EXTRACTION_NOTES.md`.
+- `scripts/agents/`: plain shell/Python scripts with a stable CLI. They read `ecosystem.yaml`:
+  `guard-check`, `log-event`, `gate`, `deploy-dev`, `rollback-dev`, `worktree` (create/cleanup), `run-task`, `review-task`, `status-report`, `search-logs`, `build-dashboard`, `run-loop`, `install-hooks`.
+- `tasks/{backlog,in-progress,review,waiting-owner,done}/`: one markdown file per task (`templates/task.md`).
+- `logs/`: discussions, events and digests.
+- `ecosystem.yaml`: **all** project-specific settings (`templates/ecosystem.yaml`). No other file may hardcode project names, paths or commands.
+
+**Layer 2: Enforcement that no editor can bypass**
+- Git hooks, installed by `install-hooks`:
+  - pre-commit: secret scan, forbidden paths, fast lint
+  - commit-msg: naming and attribution rules
+  - pre-push: block pushes to protected branches, run the fast gate
+- CI: the full gate + guard checks on every PR, whoever wrote the code.
+- Hosting settings: branch protection on main (and dev if suitable), required checks, no direct pushes, and prod/UAT deploy workflows behind environments with required human reviewers. If the agent cannot apply these, it gives the owner the exact settings.
+
+**Layer 3: Thin adapters.** See `editor-adapters.md`. Adapters contain configuration only; every check calls a Layer 1 script.
+
+## Guardrails (blocked + logged)
+- Pushing or committing directly to protected branches; force-pushing; rewriting shared history
+- Writing outside the task's worktree, or outside the allowed paths of related repos
+- Reading/printing env files, keys or credentials
+- Running prod/UAT deploy commands or workflow triggers (CLI, `workflow_dispatch`, tags)
+- Deleting branches, worktrees, data or migrations without an owner-approved item list
+- Touching the owner's uncommitted work
+- Destructive DB commands against non-dev databases
+
+**Self-test** (Phase 3): deliberately attempt each blocked action safely at 3 levels: (1) each editor adapter, (2) plain `git` with no AI involved, (3) CI on a test PR. Also show that allowed actions work (for example, writing inside a task worktree). "Skipped" counts as failed.
+
+## Risk classes
+- **Low**: tests, docs, lint fixes, refactors with no behaviour change, small UI/copy fixes, log/dashboard work, marketing drafts.
+- **Medium**: new features/endpoints, backward-compatible schema changes, dependency upgrades, dev-infra changes, non-core changes in shared services.
+- **High** (manual at every level): auth/tokens/OIDC, permissions/roles, tenant isolation, payments/billing, personal data, secrets, destructive migrations, deploy workflows, scope/roadmap or cost changes.
+
+When unsure, choose the higher class.
+
+## Autonomy levels
+- **Level C (the start)**: Low-risk tasks auto-merge to dev and auto-deploy to dev after passing the full gate. Medium and High risk tasks wait for the owner.
+- **Level B**: Low is automatic; Medium gets one batch approval per day; night runs are allowed; High waits for the owner per item.
+- **Level A (fallback)**: everything waits.
+
+**Promotion C → B**: the manager *proposes* it when all of these hold: ≥ 20 tasks done, owner rejection rate ≤ 15%, zero guardrail incidents or secret leaks, and the test suite stable over the last 5 runs. Only the owner can approve it.
+
+**Automatic downgrade** (one level): rejection rate > 25% over the last 10 tasks, a guardrail incident, 2 consecutive failed dev smoke tests, or a budget overrun. Tell the owner why.
+
+**Stop conditions**: budget or maximum run time reached; a task fails 3 times; a High-risk decision is needed; a debate escalates; the Definition of Sellable reaches 100% (present a "ready to sell" report).
+
+**run-loop**: runs headless with the configured runtime, picks the next allowed task, writes a checkpoint after every step, resumes after a crash, a context reset or a usage-limit pause, and enforces the level, the budget and the stop conditions.
+
+## Logging and audit trail
+- `logs/discussions/<task-id>.md`: a chronological thread (`templates/discussion.md`). Agents write to it *while* working. A task without a thread cannot enter review.
+- `docs/agent-ecosystem/decisions.md`: decision records (`templates/decision.md`).
+- `logs/events.jsonl`: one JSON object per line: `{ts, session_id, runtime, model, agent, repo, task_id, event_type, tool, summary, files, result, tokens_estimate}`. Event types include task_assigned, tool_call, file_changed, test_run, review_verdict, debate_round, guardrail_block, escalation, approval_requested, approved, rejected, deployed, rolled_back.
+- The guardrail log: every block is recorded with its reason. Blocks are never silent.
+- `logs/digest/<date>.md`: a morning report covering what shipped automatically, what is waiting for the owner (sorted by risk), debates, blocks, metrics, the autonomy level and the Definition of Sellable progress.
+- `logs/dashboard.html`: one self-contained local page with a timeline, per-task threads, decisions, blocks, per-agent activity and cost, and Sellable progress.
+- Logging is triggered by hooks (it does not rely on agents remembering to log), logs are append-only, and secrets and personal data are redacted.

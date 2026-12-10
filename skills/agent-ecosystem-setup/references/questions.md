@@ -1,0 +1,54 @@
+# Phase 1 question bank
+
+Ask all of these in one numbered batch, grouped by letter. Give a suggested default for each question, based on the Phase 0 assessment, so the owner can reply "default". Skip any question the code already answers, and say what you found instead.
+
+## A. Scope and goal
+1. What does "project complete" mean? List the remaining features/modules you found (from TODOs, trackers, docs, worktrees) and ask the owner to confirm, add or remove items.
+2. What are the priorities and order? Are there any hard deadlines?
+3. What is out of scope (production deploys, certain channels, big refactors)?
+
+## B. Quality bar
+4. Which kinds of tests are needed (unit / integration / API / E2E browser / load)? What is the coverage floor (keep any existing CI floor)?
+5. Are there performance and security requirements? Which scanners are already in use (gitleaks, audits, linters, type checkers)?
+6. What is the Definition of Done per task (default: spec + acceptance criteria, code + tests, full gate, independent review, PM acceptance, discussion thread logged, dev deploy + smoke test)?
+
+## C. Dev deployment
+7. Where is "dev" (local Docker/Podman Compose, a VM, k8s, cloud)? Give URLs and ports.
+8. How do deployments happen (a script after merging to dev, a CI pipeline)?
+9. How are secrets provided (a git-ignored env file, a secret manager, CI secrets)? Never ask for secret values.
+10. What is the rollback method (record the previous SHA/image; migration downgrade only if it is safe)?
+
+## D. Agent ecosystem
+11. Which AI tools are installed (Antigravity, Claude Code, Codex, Cursor, others)? Which one is the primary editor? Which can run headless?
+12. What is the maximum number of parallel builders (default 3)?
+13. Should a second model review the work (default: yes, a different model from the builder; otherwise a fresh isolated session)?
+14. Which existing skills/agent configs should be reused?
+
+## E. Workflow
+15. What is the branching strategy (default: one branch + worktree per task, merged into `dev`, never directly into `main`)?
+16. How should approvals happen (default: a batch report in the morning digest; the owner replies `approve` or `reject: <reason>` per item)?
+17. Are there company/compliance rules (naming, attribution, licensing, data residency)?
+
+## F. Product, market and go-to-market
+18. Who is the target customer (persona, company size, region), and what problem does the product solve?
+19. What is the business goal, and which 2–3 KPIs define success?
+20. Which competitors or alternatives do you know about?
+21. What is the pricing/monetisation model?
+22. What are the launch channels and the brand voice?
+23. Is web research allowed for market analysis (every claim cited or marked `[assumption]`)?
+
+## G. Logs and observability
+24. Should discussion logs be committed to git or kept local (default: discussions, digests and decisions committed; raw events git-ignored)?
+25. What is the retention period (default: 30 days for raw events)?
+26. Should there be a local HTML dashboard (default: yes)?
+
+## H. Autonomy and "sellable"
+27. Confirm or edit the proposed **Definition of Sellable** (security, reliability, billing, quality, docs/onboarding, legal drafts, support, prod-readiness checklist, GTM drafts).
+28. What is the daily budget and the maximum run time per night (suggest a lower cap for the first week)?
+29. How should the owner be notified (a report file, a desktop notification, or another channel)?
+
+## I. Related repos and shared services
+30. Which other repos does this project depend on (auth/IAM, billing, SDKs, infra)? May agents change them?
+31. Who else consumes those shared services? (Shared services stay generic and multi-product, use versioned contracts, and keep backward compatibility.)
+32. Is there uncommitted work in any of these repos that agents must not touch?
+33. Will this ecosystem be reused in other projects later? (Default: yes. Keep everything project-specific in `ecosystem.yaml`.)

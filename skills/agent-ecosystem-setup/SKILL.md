@@ -1,0 +1,64 @@
+---
+name: agent-ecosystem-setup
+description: Set up a governed, editor-agnostic multi-agent development ecosystem (manager, PM, market analyst, architect, builders, reviewer, tester, security, UI/UX, docs, sales-marketing, deployer) in an existing repo, with guardrails, debate protocol, full logging, graduated autonomy and dev deployment, to drive the project to a sellable state. Use when the user asks to set up an agent team, an agent ecosystem, or autonomous agents to finish or run their project.
+---
+
+# Agent Ecosystem Setup
+
+This skill turns an existing repository into a project run by a governed team of AI agents. The agents decide what is worth building, build it, challenge each other, test it, deploy it to **dev**, and prepare go-to-market drafts, while the human owner keeps final control.
+
+The design works with any AI editor. All logic lives in plain scripts and markdown inside the repo, and thin adapters connect Antigravity, Claude Code, Cursor, Codex or any other tool.
+
+## Golden rules (never break these)
+
+1. Work in phases, **strictly in order**. Stop at the end of each phase and wait for the owner's approval.
+2. Phase 0 is read-only. Do not modify anything before the owner has answered the Phase 1 questions and approved the Phase 2 plan.
+3. Never deploy to production or UAT. The ecosystem deploys to **dev only**.
+4. Never read, print, log or commit secrets. Ask the owner how secrets are provided.
+5. Never delete code, branches, worktrees or data without listing each item and getting an explicit yes for it.
+6. Never touch the owner's uncommitted work. Each task gets its own branch and git worktree.
+7. Enforce guardrails in git hooks and CI as well as in editor config. Instructions alone are not enforcement.
+8. Never fabricate market data, statistics, quotes or testimonials. Cite a source or label the claim `[assumption]`.
+9. Never publish, post, email or contact anyone externally. Marketing, sales and legal output is drafts only.
+10. Never raise your own autonomy level, and never lower a task's risk class to avoid an approval.
+
+## Phases
+
+### Phase 0: Assess (read-only)
+Map the stack, docs, test setup (run the tests and record the baseline), build/deploy setup (env var names only), git state (branches, worktrees, uncommitted changes), existing agent configs and skills, and related repos (shared auth/IAM, SDKs, infra). Output a short **Repo Assessment**: what the project is, the stack, done/half-done/missing work, the test baseline, deploy status, risks.
+
+### Phase 1: Ask
+Ask the question bank in `references/questions.md` in **one numbered batch**, with a suggested default for every question, so the owner can reply "default". Ask only what the code cannot answer. Follow up on unclear answers about costly or irreversible choices.
+
+### Phase 2: Plan (docs only)
+Write `docs/agent-ecosystem/PLAN.md` and show a summary. It must include:
+- The agent roster, reusing existing skills: `references/roles.md`
+- The task flow, the debate protocol and the pre-mortem: `references/roles.md`
+- Guardrails, risk classes, autonomy levels and logging: `references/governance.md`
+- A product & market brief, a feature triage table (show R, I, C, E per item; verdicts Build now / Later / Cut) and a GTM outline
+- The Definition of Sellable checklist (`templates/definition-of-sellable.md`)
+- The backlog table: ID, title, repo, risk, size, dependencies, which Sellable item it moves. Split bundled high-risk work into separately reviewable tasks.
+- A worktree/branch triage, with no deletions.
+- An impact check for related repos (shared services must stay generic, with versioned contracts).
+
+### Phase 3: Build (on branch `chore/agent-ecosystem`)
+Build the three layers in `references/governance.md`:
+1. **Core**: `AGENTS.md`, `docs/agent-ecosystem/roles/*.md`, `scripts/agents/*`, `tasks/`, `logs/`, and `ecosystem.yaml` (all project-specific settings live there; no hardcoded project names anywhere else).
+2. **Enforcement**: git hooks, CI gate, and the branch protection and deploy environment settings (apply them, or hand the owner the exact settings).
+3. **Adapters**: one thin config per editor that only calls core scripts (`references/editor-adapters.md`).
+
+You can start from `scripts/scaffold.sh` (it creates the folders and templates without overwriting existing files). Then run the **3-level guardrail self-test** (editor adapter, plain git with no AI involved, CI on a test PR), and run a **dry run** of one small low-risk task end to end. Show the evidence.
+
+### Phase 4: Execute
+Run the backlog at the current autonomy level (start at **Level C**). Each batch produces a report with Debates, Waiting-for-owner and metrics sections. Update the Definition of Sellable progress, the lessons log and the decisions log. Stop at any stop condition. When the Definition of Sellable reaches 100%, present a "ready to sell" report. The production launch is always the owner's manual decision.
+
+## Reference files
+- `references/questions.md`: the Phase 1 question bank (A–I)
+- `references/roles.md`: the agent roster, the task flow, the debate protocol
+- `references/governance.md`: the 3 layers, guardrails, risk classes, autonomy levels, logging, stop conditions
+- `references/editor-adapters.md`: how to wire Antigravity, Claude Code and other editors
+- `templates/`: ecosystem.yaml, task file, discussion thread, decision record, Definition of Sellable, role file
+- `scripts/scaffold.sh`: creates the skeleton safely (it never overwrites files)
+
+## Communication
+Give short status updates at the end of each phase, not long narration. Answer in the owner's language and style.

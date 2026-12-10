@@ -1,0 +1,43 @@
+# Definition of Sellable
+
+Progress: 0 / N (0%) — updated by manager after each batch.
+"Sellable" = ready for the owner to launch. The production launch is always the owner's manual decision.
+
+## Security & Auth
+- [ ] S-01 Zero open critical/high security findings
+- [ ] S-02 Secret rotation mechanism implemented; leaked keys rotated (by owner)
+- [ ] S-03 Auth/OIDC flows verified end-to-end on dev
+- [ ] S-04 Tenant isolation verified by tests
+- [ ] S-05 Secret scanning + attribution guards green in CI
+
+## Reliability & Scale
+- [ ] R-01 Failure handling (retries/circuit breakers/DLQ) — zero silent loss verified
+- [ ] R-02 Load test acceptance passing on dev
+- [ ] R-03 DB backup + restore drill passed on dev
+- [ ] R-04 Alerting rules defined for key failure modes
+- [ ] R-05 Observability (metrics/traces/logs) on critical paths
+
+## Billing & Plans
+- [ ] B-01 Plans/pricing catalog correct
+- [ ] B-02 Quota/usage enforcement correct
+- [ ] B-03 Paid upgrade E2E works on dev (payment provider in test mode)
+
+## Quality
+- [ ] Q-01 Full gate green (tests, lint, types, builds); coverage floor met
+- [ ] Q-02 No dead buttons / silent errors in UI; E2E green
+- [ ] Q-03 0 open P0/P1 bugs
+
+## Docs & Onboarding
+- [ ] D-01 API/SDK docs in sync with code
+- [ ] D-02 Signup → first successful use verified in browser (target time: ___)
+
+## Legal & Support (drafts — require human/legal review)
+- [ ] L-01 ToS, Privacy Policy, DPA drafts (marked DRAFT)
+- [ ] L-02 Data protection checklist (e.g. DPDP/GDPR as applicable)
+- [ ] L-03 Support channel, status page plan, incident runbook
+- [ ] L-04 Production deployment checklist PREPARED (not executed)
+
+## Go-to-market (drafts)
+- [ ] G-01 Positioning + competitor matrix (cited)
+- [ ] G-02 Landing copy, one-pager, demo script, FAQs — only verified claims
+- [ ] G-03 Launch plan + launch post drafts

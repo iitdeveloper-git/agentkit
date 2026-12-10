@@ -1,117 +1,233 @@
-# IITDeveloper AgentKit
+<p align="center">
+  <img src=".github/assets/banner.png" alt="AgentKit by IITDEVELOPER: your AI engineering team, governed" width="100%" />
+</p>
 
-**Turn any repo into a project run by a governed AI agent team.**
+<p align="center">
+  <img src="https://img.shields.io/badge/version-0.5.2-3b82f6?style=for-the-badge" alt="Version 0.5.2" />
+  <img src="https://img.shields.io/badge/status-beta-f59e0b?style=for-the-badge" alt="Status: beta" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-22c55e?style=for-the-badge" alt="Apache 2.0 License" /></a>
+</p>
+<p align="center">
+  <img src="https://img.shields.io/badge/Claude_Code-plugin-d97757?style=for-the-badge" alt="Claude Code plugin" />
+  <img src="https://img.shields.io/badge/Cursor-plugin-111827?style=for-the-badge" alt="Cursor plugin" />
+  <img src="https://img.shields.io/badge/Antigravity-plugin-4285f4?style=for-the-badge" alt="Antigravity plugin" />
+  <img src="https://img.shields.io/badge/any_AI_editor-AGENTS.md-6b7280?style=for-the-badge" alt="Any AI editor via AGENTS.md" />
+</p>
 
-Installable as a plugin in **Claude Code**, **Cursor** and **Google Antigravity**, from one shared skill source.
+<h3 align="center">Turn any repo into a project run by a governed AI engineering team.</h3>
 
-AgentKit sets up a multi-agent development team in an existing repository. The agents decide which features are worth building, build them, challenge each other's work, test it, deploy it to **dev**, and draft the go-to-market material, while you keep the final say on everything that matters.
+<p align="center">
+  A CTO, a product manager, architects, builders, reviewers, testers, security and docs agents:<br/>
+  they <b>debate</b>, <b>build</b>, <b>verify</b> and <b>learn from their mistakes</b>, while <b>you keep the final say</b>.
+</p>
 
-AgentKit is editor-agnostic. It works with Google Antigravity, Claude Code, Codex, Cursor, or whatever tool you use next.
-
-> **Status: beta (v0.1).** It is being validated on a real production-bound SaaS project. Expect changes.
+<p align="center">
+  <a href="#-quick-start"><b>Quick start</b></a> ·
+  <a href="#-what-you-get"><b>Features</b></a> ·
+  <a href="#-how-it-works"><b>How it works</b></a> ·
+  <a href="#-install"><b>Install</b></a> ·
+  <a href="#-the-iitdeveloper-toolkit-family"><b>DeployKit</b></a>
+</p>
 
 ---
 
-## Why
+## 🤔 Why AgentKit?
 
-One AI agent running loose in a repo produces drift, bloat and risky changes. AgentKit adds the structure a senior engineering team would have:
+One AI agent running loose in a repo gives you drift, bloat and risky changes. **AgentKit gives your agents the structure of a senior engineering team**: roles, reviews, guardrails, audit trails and a learning loop, with a human owner who has the final word.
 
-- **Roles** with clear ownership and hard limits
-- **Guardrails** enforced in git hooks and CI, not only in prompts
-- **Healthy conflict**: agents challenge each other with evidence, for at most 2 rounds, and anything unresolved escalates to you
-- **A full audit trail**: who said what, when and why, for every task
-- **Graduated autonomy**: agents start supervised and earn more autonomy based on measured results
-- **Product thinking**: every feature has to justify itself (RICE), and marketing claims have to be verified first
+| | ❌ A single unsupervised agent | ✅ AgentKit |
+|---|---|---|
+| **Decisions** | builds whatever it's asked | the PM runs RICE triage, debates the request, and returns BUILD / LATER / REJECT |
+| **Quality** | self-reviews | an adversarial reviewer on a different model, a tester who tries to break things, an evidence gate |
+| **Safety** | prompt-level "please be careful" | guardrails in **git hooks + CI**; agents can't weaken or self-approve them |
+| **Autonomy** | all or nothing | earned step by step (Level A → C → B), capped by what the project can safely support |
+| **Mistakes** | repeated | logged → turned into automatic checks → **CTO coaching** for agents that struggle |
+| **Traceability** | chat history | every debate, decision and action logged; daily digest; dashboard |
+| **Your role** | babysitter | **owner**: say what you want, approve what matters |
 
-## The team
+---
 
-| Agent | Responsibility |
-|---|---|
-| cto | Technical direction: ADRs, build-vs-buy, the tech-debt budget, tie-breaks engineering debates, weekly tech review, agent coaching from the mistake ledger |
-| manager | Engineering manager: breaks down work, assigns risk classes, runs the queue, writes reports |
-| product-manager | Decides *what* and *why*: RICE triage, acceptance criteria, roadmap |
-| market-analyst | Competitors, pricing, personas; every claim is cited or marked `[assumption]` |
-| architect | Specs, pre-mortems, cross-repo contracts |
-| builder (1..N) | Implements tasks in isolated git worktrees |
-| reviewer | Adversarial review, ideally on a different model from the builder |
-| tester | Tries to break things and collects evidence |
-| security | Secrets, dependencies, auth/tenant isolation, red-teaming |
-| ui-ux-designer | UX consistency, accessibility, before/after screenshots |
-| docs-writer | API/SDK docs, onboarding, changelog |
-| sales-marketing | Positioning, landing copy, launch drafts (drafts only, never published) |
-| verifier/deployer | Proves changes on the safe verify target (dev deploy, package install, emulator...); never touches prod |
+## ✨ What you get
 
-## Your job once it runs: say what you want
+<table>
+<tr>
+<td width="50%" valign="top">
 
+### 👥 A full AI team
+**CTO** · **Product Manager** · Engineering Manager · Architect · Builders · Reviewer · Tester · Security · UI/UX · Docs · Market Analyst · Sales & Marketing · Verifier.
+Roles have clear ownership and hard limits. Optional roles can be switched off per project.
+
+</td>
+<td width="50%" valign="top">
+
+### 🛡️ Guardrails no agent can bypass
+Protected branches, no prod/UAT deploys, no secrets, no discarded work. Enforced by **git hooks + CI**. Agents can't change their own guardrails: those changes reach the repo only through **owner scripts** you review and run.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### ⚖️ Healthy debate
+The PM challenges the architect, the reviewer challenges the builder, security red-teams everyone. Evidence only, steelman first, **max 2 rounds**. Technical deadlocks go to the **CTO**; product, cost and risk questions come to **you**.
+
+</td>
+<td valign="top">
+
+### 🎚️ Graduated autonomy
+Start supervised (Level C: only low-risk work ships automatically). Earn Level B with measured results. **High-risk work is always manual.** Autonomy is capped by the project's safety net: no tests, no auto-merge.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 🧠 Learns from its mistakes
+A **mistake ledger**, a **scorecard** per agent/model, repeat mistakes → **automatic checks**, and **CTO coaching notes** that struggling agents read before every task. Generic lessons flow back into AgentKit, so every project starts smarter.
+
+</td>
+<td valign="top">
+
+### 🧩 Fits the project you have
+No CI? No tests? Not on GitHub? A library, CLI, mobile app or data pipeline? AgentKit **discovers what exists**, lets you **build, skip or defer** each missing piece, and picks a **Minimal / Standard / Full** profile.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 💡 "I want X" → delivered
 ```
 /feature Customers want delivery reports on WhatsApp
 ```
-The **product-manager** researches the request with the market analyst, architect, security and sales agents. They debate it (with evidence, for at most 2 rounds), and you get a one-page **Feature Decision Brief** with a verdict:
-**BUILD** (backlog tasks are created and delivered end to end), **LATER** or **REJECT** (with a cheaper alternative where one exists). You can always override the verdict.
+Research → debate → a one-page **Feature Decision Brief** → end-to-end delivery if it's a BUILD. You can always override the verdict.
 
-## Works with the project you actually have
+</td>
+<td valign="top">
 
-No CI? No tests? Not on GitHub? A library, CLI, mobile app or data pipeline instead of a web app? AgentKit **discovers what exists**, asks you whether to **build, skip or defer** each missing piece, and picks a profile:
+### 📊 Full visibility, controlled cost
+Per-task discussion threads, ADRs, decision records, a **morning digest**, a **weekly CTO tech review**, a local dashboard. Model tiers per role, token budgets, and pause/resume on usage limits.
+
+</td>
+</tr>
+</table>
+
+---
+
+## 🧭 How it works
+
+```mermaid
+flowchart LR
+    P0["🔍 Phase 0<br/>Assess<br/><i>read-only</i>"] --> P1["❓ Phase 1<br/>Ask<br/><i>one batch, with defaults</i>"]
+    P1 --> P2["🗺️ Phase 2<br/>Plan<br/><i>profile · roster · backlog</i>"]
+    P2 --> P3["🏗️ Phase 3<br/>Build<br/><i>guardrails · self-test · dry run</i>"]
+    P3 --> P4["🚀 Phase 4<br/>Execute<br/><i>until 'sellable'</i>"]
+    P0 -. "you approve" .- P1
+    P1 -. "you approve" .- P2
+    P2 -. "you approve" .- P3
+    P3 -. "you approve" .- P4
+```
+
+Every phase stops and waits for your approval. After that, a task flows like this:
+
+```mermaid
+flowchart LR
+    A["💡 Idea / /feature"] --> B["📋 PM triage<br/>RICE"]
+    B --> C["📐 Spec +<br/>pre-mortem"]
+    C --> D["🔨 Build<br/>isolated worktree"]
+    D --> E["🔎 Review · 🛡️ Security<br/>🎨 UI/UX"]
+    E --> F["🧪 Test +<br/>evidence"]
+    F --> G{"🎚️ Autonomy<br/>gate"}
+    G -- "Low risk" --> H["✅ Merge via PR<br/>(all checks green)"]
+    G -- "Medium / High" --> I["👤 Waits for you"]
+    I --> H
+    H --> J["🚦 Verify target<br/>+ rollback"]
+    J --> K["📝 Docs · release notes"]
+```
+
+### 🏢 Org chart
+
+```mermaid
+flowchart TB
+    O["👤 You: Owner / CEO<br/><b>final say</b>"]
+    O --> CTO["🧠 CTO<br/>architecture · ADRs · tech debt<br/>coaching · weekly review"]
+    O --> PM["📋 Product Manager<br/>what & why · RICE · briefs"]
+    PM --> MA["📈 Market Analyst"]
+    PM --> SM["📣 Sales & Marketing"]
+    CTO --> EM["🧑‍💼 Engineering Manager<br/>queue · risk classes · digest"]
+    EM --> AR["📐 Architect"]
+    EM --> BU["🔨 Builders"]
+    EM --> RV["🔎 Reviewer"]
+    EM --> TE["🧪 Tester"]
+    EM --> SE["🛡️ Security"]
+    EM --> UX["🎨 UI/UX"]
+    EM --> DO["📚 Docs"]
+    EM --> VE["🚦 Verifier"]
+```
+
+### 🧠 The learning loop
+
+```mermaid
+flowchart LR
+    M["❗ Mistake caught<br/>gate · review · CI · owner"] --> L["📒 Mistake ledger"]
+    L --> S["📊 Scorecard<br/>per agent & model"]
+    L -->|repeats 2+| C["🔒 Automatic check<br/>lint · test · guard · CI"]
+    S -->|struggling| K["🧑‍🏫 CTO coaching note<br/>read before every task"]
+    S -->|"< 60% first-pass"| B["🚧 Circuit breaker<br/>low-risk work only"]
+    L -->|generic lesson| U["⬆️ Upstream to AgentKit<br/>every project learns"]
+```
+
+---
+
+## 🧩 Works with the project you actually have
 
 | Profile | You have | Max autonomy |
 |---|---|---|
-| **Minimal** | git, few or no tests | everything waits for you, until a test baseline exists |
-| **Standard** | git + tests (+ maybe CI) | Low-risk changes auto-merge when tests cover them |
-| **Full** | hosted repo + CI + tests + scans + a verify target | earned Level B |
+| 🟡 **Minimal** | git, few or no tests | everything waits for you, until a test baseline exists |
+| 🔵 **Standard** | git + tests (+ maybe CI) | low-risk changes auto-merge **when tests cover them** |
+| 🟢 **Full** | hosted repo + CI + tests + scans + a verify target | earned **Level B** |
 
-"Deploy to dev" generalizes to a **verify target** that fits the project type: a dev environment, a package install test, CLI smoke commands, an emulator, a sample dataset, a sandbox `plan`, or a docs preview.
+**"Deploy to dev" becomes a _verify target_** that fits your project:
 
-**Need CI?** On GitHub, AgentKit sets it up with **[DeployKit](https://github.com/iitdeveloper-git/deploykit)**, IITDeveloper's open-source reusable workflows (CI, security scan, Docker build, rollback-guarded deploys, release, notifications), pinned to a release or SHA. It doesn't hand-write pipelines.
+| Web app / API | Library / SDK | CLI | Mobile / Desktop | Data / ML | Infra / IaC | Docs |
+|---|---|---|---|---|---|---|
+| dev environment + smoke | package install test | smoke commands | emulator | sample dataset | sandbox `plan` | site preview |
 
-### Org chart
-```
-              You (owner / CEO, final say)
-             /                         \
-   cto (technology)               product-manager (product)
-        |                           market-analyst · sales-marketing
-   manager (engineering)
-        |
-   architect · builders · reviewer · tester · security · ui-ux · docs · verifier
-```
-Engineering debates that are still unresolved go to the **cto**. Product, scope, cost, security and High-risk questions come to **you**.
+---
 
-## How it works
+## 🚀 Quick start
 
-```
-Phase 0  Assess (read-only)  →  Phase 1  Ask (one batch, with defaults)
-   →  Phase 2  Plan (PLAN.md, triage, backlog, Definition of Sellable)
-   →  Phase 3  Build (core + git/CI enforcement + editor adapters, self-test, dry run)
-   →  Phase 4  Execute (autonomy Level C → B, morning reports, until "sellable")
+**1. Install** (Claude Code; see [all editors](#-install)):
+
+```bash
+claude plugin marketplace add iitdeveloper-git/agentkit
+claude plugin install agentkit@iitdeveloper
 ```
 
-Each phase stops and waits for your approval.
+**2. Open your repo and say:**
 
-### Three layers
-1. **Core**: `AGENTS.md`, role docs, plain scripts in `scripts/agents/`, file-based `tasks/` and `logs/`, and a single `ecosystem.yaml` for all project-specific settings.
-2. **Enforcement**: git hooks + CI + branch protection. These work no matter which editor, agent or person wrote the code.
-3. **Adapters**: thin configs for each editor that only call the core scripts.
+> Use the agent-ecosystem-setup skill to set up a governed agent team for this repo. Start with Phase 0.
 
-### Built-in lessons from production
-AgentKit ships with the failure modes we hit running it on a real SaaS project, together with the rules that prevent them (`references/lessons-from-production.md`):
-- agents can't weaken or self-approve their own guardrails; enforcement changes reach the repo only through reviewed **owner scripts** (a self-verified template is included)
-- hardened push detection, non-vacuous CI checks, and bootstrap exemptions pinned to a PR number + SHA
-- a fallback for hosting plans without branch protection: PR-only merges on fully completed green checks, a deploy actor lock, and a daily drift audit
-- agent vs owner identity, dev/prod database parity, stale integration branches, and dependency alerts as "sellable" blockers
+**3. Answer one batch of questions.** Most answers have defaults, so you can just reply `default`.
 
-### Agents that learn from their mistakes
-Every mistake (a failed gate, a rejected review, a broken script, a bug found after merge) goes into a **mistake ledger**. A mistake that repeats becomes an **automatic check** (lint, test, guard or CI), so it can't happen a third time. A **scorecard** per agent and model tracks first-pass approval, rework and escapes. The **cto** writes **coaching notes** for agents that struggle; they read them before every task, and the reviewer checks those items. Circuit breakers limit a struggling model to Low-risk work. Generic lessons are proposed upstream to AgentKit, so every future project starts smarter (`references/quality-control.md`).
+**4. Approve the plan.** The team sets itself up, proves its guardrails work, and starts on your backlog.
 
-### Token management
-Model tiers per role, strict context hygiene, a per-task token ledger with outlier flags, daily budgets, and pause/resume on usage limits (`references/token-management.md`).
+**5. From then on, your job is:**
 
-### Autonomy levels
-- **C (start)**: low-risk work (tests, docs, small fixes) ships to dev automatically. Everything else waits for you.
-- **B (earned)**: medium-risk work goes into one batch approval per day, and night runs are allowed. Promotion happens only with your approval, after ≥ 20 tasks, ≤ 15% rejections, zero incidents, and a separate bot account for the agents.
-- **High-risk** work (auth, payments, data, secrets, deploy workflows, scope changes, and any change to the agents' own guardrails) is always manual.
+| When | What you do |
+|---|---|
+| ☀️ Every morning | read the digest (overrides and drift flags are always at the top) |
+| ✅ When asked | `approve` / `reject: <reason>` on waiting tasks |
+| 🔐 Occasionally | review and run an owner script for guardrail changes |
+| 💡 Anytime | `/feature <what you want>` |
 
-## Install
+---
 
-### Claude Code (plugin, recommended)
+## 📦 Install
+
+<details open>
+<summary><b>Claude Code</b> (recommended)</summary>
+
 One step (Claude Code 2.1.275 or later):
 ```
 /plugin install agentkit --marketplace iitdeveloper-git/agentkit
@@ -121,24 +237,22 @@ Or in two steps:
 claude plugin marketplace add iitdeveloper-git/agentkit
 claude plugin install agentkit@iitdeveloper
 ```
-The skill is then available as `/agentkit:agent-ecosystem-setup`. To update later, run `claude plugin marketplace update iitdeveloper`.
+The skill is then available as `/agentkit:agent-ecosystem-setup`. To update: `claude plugin marketplace update iitdeveloper`.
+</details>
 
-> The repo is currently private, so only people with access to it can install the plugin.
+<details>
+<summary><b>Cursor</b> (beta)</summary>
 
-### Cursor
-AgentKit ships a Cursor plugin manifest (`.cursor-plugin/plugin.json`) and a marketplace file (`.cursor-plugin/marketplace.json`).
+```bash
+git clone https://github.com/iitdeveloper-git/agentkit
+mkdir -p ~/.cursor/plugins/local
+cp -r agentkit/plugins/agentkit ~/.cursor/plugins/local/agentkit
+```
+Restart Cursor. A team admin can also add this repo to the Cursor team marketplace (Dashboard → Plugins).
+</details>
 
-- **From the repo (local plugin):**
-  ```bash
-  git clone https://github.com/iitdeveloper-git/agentkit
-  mkdir -p ~/.cursor/plugins/local
-  cp -r agentkit/plugins/agentkit ~/.cursor/plugins/local/agentkit
-  ```
-  Restart Cursor. The `agent-ecosystem-setup` skill then shows up in the agent.
-- **Team marketplace:** a Cursor team admin can add this repo to the team marketplace (Dashboard → Plugins).
-
-### Google Antigravity
-AgentKit ships an Antigravity manifest (`.antigravity-plugin/plugin.json`).
+<details>
+<summary><b>Google Antigravity</b> (beta)</summary>
 
 ```bash
 git clone https://github.com/iitdeveloper-git/agentkit
@@ -146,57 +260,104 @@ agy plugin validate ./agentkit/plugins/agentkit
 agy plugin install ./agentkit/plugins/agentkit
 ```
 Or copy `plugins/agentkit` into `.agents/plugins/` (one workspace) or `~/.gemini/config/plugins/` (all workspaces).
+</details>
 
-> Antigravity and Cursor support is **beta**. The manifests follow each editor's published format, but please report any install issue.
+<details>
+<summary><b>Any other AI tool</b></summary>
 
-### Any other AI tool
-Point the agent at the skill directly:
+Point your agent at the skill:
 > Read `plugins/agentkit/skills/agent-ecosystem-setup/SKILL.md` and its references, then set up the agent ecosystem in this repo.
-
-## Quick start
-
-Open your repo in your AI editor and say:
-
-> Use the agent-ecosystem-setup skill to set up a governed agent team for this repo. Start with Phase 0.
 
 To create just the folder skeleton (this never overwrites existing files):
 ```bash
-bash path/to/agent-ecosystem-setup/scripts/scaffold.sh --dry-run   # preview
-bash path/to/agent-ecosystem-setup/scripts/scaffold.sh             # create
+bash plugins/agentkit/skills/agent-ecosystem-setup/scripts/scaffold.sh --dry-run   # preview
+bash plugins/agentkit/skills/agent-ecosystem-setup/scripts/scaffold.sh             # create
 ```
+</details>
 
-## Repository layout
+> 🔒 The repo is currently private, so only people with access can install the plugin.
+
+---
+
+## 🛡️ Built from real production lessons
+
+AgentKit isn't theoretical. It ships with the failure modes we hit while running it on a real, production-bound SaaS project, and the rules that prevent them:
+
+- 🔐 Agents **can't weaken or self-approve** their own guardrails. Enforcement changes land only through reviewed, self-verified **owner scripts**.
+- 🎯 **Hardened push detection**: exact target refs, `+refspec`, `--all`/`--mirror`, `HEAD`, chained commands, global git options.
+- ✅ **Non-vacuous CI**: full history, PR-scoped commits, a failure when nothing was checked, bootstrap exemptions pinned to a PR number + SHA.
+- 🧰 **No branch protection on your plan?** PR-only merges on fully green checks, a deploy actor lock, and a daily drift audit.
+- 🧹 **Never discard work** to "clean" a worktree. Dev runs the production DB engine. A green CI baseline comes before any auto-merge.
+
+See [`lessons-from-production.md`](plugins/agentkit/skills/agent-ecosystem-setup/references/lessons-from-production.md).
+
+---
+
+## 🧰 The IITDeveloper toolkit family
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+### 🤖 AgentKit *(this repo)*
+Your governed AI engineering team: plan, build, review, test, verify, learn.
+
+</td>
+<td width="50%" valign="top">
+
+### 🚀 [DeployKit](https://github.com/iitdeveloper-git/deploykit)
+Open-source reusable GitHub Actions for CI, security scans, Docker builds, rollback-guarded deploys, releases and multi-channel notifications. **AgentKit uses DeployKit by default** when your project needs CI.
+
+</td>
+</tr>
+</table>
+
+---
+
+## 🗂️ Repository layout
 
 ```
-.claude-plugin/marketplace.json          # Claude Code marketplace "iitdeveloper"
-.cursor-plugin/marketplace.json          # Cursor marketplace "iitdeveloper"
-scripts/check-manifests.sh               # keeps all manifests on the same name/version
+.claude-plugin/marketplace.json            Claude Code marketplace "iitdeveloper"
+.cursor-plugin/marketplace.json            Cursor marketplace "iitdeveloper"
+scripts/check-manifests.sh                 keeps every manifest on the same name/version
 plugins/agentkit/
-  .claude-plugin/plugin.json             # Claude Code manifest
-  .cursor-plugin/plugin.json             # Cursor manifest
-  .antigravity-plugin/plugin.json        # Antigravity manifest
+  .claude-plugin/  .cursor-plugin/  .antigravity-plugin/      one manifest per editor
   skills/agent-ecosystem-setup/
-    SKILL.md                             # the process + golden rules
-    references/                          # questions, roles & debate, governance, editor adapters,
-                                         # capability-profiles, lessons-from-production, quality-control,
-                                         # feature-intake, token-management
-    templates/                           # ecosystem.yaml, task, discussion, decision, sellable, role,
-                                         # feature-brief, owner-apply.sh, adr, tech-review,
-                                         # coaching-note
-    scripts/scaffold.sh                  # safe skeleton generator
+    SKILL.md                               the process + golden rules
+    references/                            capability-profiles · lessons-from-production · quality-control
+                                           roles · governance · questions · feature-intake
+                                           token-management · editor-adapters
+    templates/                             ecosystem.yaml · owner-apply.sh · task · discussion · decision
+                                           adr · tech-review · coaching-note · feature-brief · sellable · role
+    scripts/scaffold.sh                    safe skeleton generator
 ```
 
-## Roadmap
-- [x] Production lessons, feature intake, token management, and an owner-script template (v0.4)
-- [ ] Reference implementations of the core scripts (guard-check, log-event, gate, run-loop, drift-audit, dashboard), extracted from a production project
-- [ ] Ready-made adapters for Antigravity and Claude Code
-- [ ] An `install-hooks` script and CI templates (GitHub Actions)
-- [ ] A multi-project portfolio manager
+---
 
-## Releasing
-Bump `version` in all three plugin manifests, run `bash scripts/check-manifests.sh` and `claude plugin validate .`, and update `CHANGELOG.md`.
+## 🛣️ Roadmap
 
-## License
-Apache License 2.0. See [LICENSE](LICENSE).
+- [x] Phased setup, 12+ roles, debate protocol, 3-layer governance, graduated autonomy
+- [x] Plugins for Claude Code, Cursor and Antigravity from one skill source
+- [x] Production lessons, `/feature` intake, token management, owner-script template
+- [x] Capability profiles, verify targets, DeployKit integration
+- [x] CTO role, mistake ledger, scorecard, coaching notes
+- [ ] Reference implementations of the core scripts (guard-check, run-loop, drift-audit, dashboard)
+- [ ] Ready-made adapters + `install-hooks` + CI templates
+- [ ] Multi-project portfolio manager
 
-Built by [IITDeveloper](https://iitdeveloper.com).
+---
+
+## 🤝 Contributing & releasing
+
+Issues and PRs are welcome. To release: bump `version` in all three plugin manifests, run `bash scripts/check-manifests.sh` and `claude plugin validate .`, and update [`CHANGELOG.md`](CHANGELOG.md).
+
+## 📄 License
+
+[Apache License 2.0](LICENSE)
+
+---
+
+<p align="center">
+  <b>Built with ❤️ by <a href="https://iitdeveloper.com">IITDEVELOPER</a></b><br/>
+  <sub>From vision to reality, we build what works.</sub>
+</p>

@@ -27,7 +27,8 @@ One AI agent running loose in a repo produces drift, bloat and risky changes. Ag
 
 | Agent | Responsibility |
 |---|---|
-| manager | Breaks down work, assigns risk classes, runs the queue, writes reports |
+| cto | Technical direction: ADRs, build-vs-buy, the tech-debt budget, tie-breaks engineering debates, weekly tech review |
+| manager | Engineering manager: breaks down work, assigns risk classes, runs the queue, writes reports |
 | product-manager | Decides *what* and *why*: RICE triage, acceptance criteria, roadmap |
 | market-analyst | Competitors, pricing, personas; every claim is cited or marked `[assumption]` |
 | architect | Specs, pre-mortems, cross-repo contracts |
@@ -61,6 +62,18 @@ No CI? No tests? Not on GitHub? A library, CLI, mobile app or data pipeline inst
 "Deploy to dev" generalizes to a **verify target** that fits the project type: a dev environment, a package install test, CLI smoke commands, an emulator, a sample dataset, a sandbox `plan`, or a docs preview.
 
 **Need CI?** On GitHub, AgentKit sets it up with **[DeployKit](https://github.com/iitdeveloper-git/deploykit)**, IITDeveloper's open-source reusable workflows (CI, security scan, Docker build, rollback-guarded deploys, release, notifications), pinned to a release or SHA. It doesn't hand-write pipelines.
+
+### Org chart
+```
+              You (owner / CEO, final say)
+             /                         \
+   cto (technology)               product-manager (product)
+        |                           market-analyst · sales-marketing
+   manager (engineering)
+        |
+   architect · builders · reviewer · tester · security · ui-ux · docs · verifier
+```
+Engineering debates that are still unresolved go to the **cto**. Product, scope, cost, security and High-risk questions come to **you**.
 
 ## How it works
 
@@ -165,7 +178,7 @@ plugins/agentkit/
                                          # capability-profiles, lessons-from-production,
                                          # feature-intake, token-management
     templates/                           # ecosystem.yaml, task, discussion, decision, sellable, role,
-                                         # feature-brief, owner-apply.sh
+                                         # feature-brief, owner-apply.sh, adr, tech-review
     scripts/scaffold.sh                  # safe skeleton generator
 ```
 

@@ -2,11 +2,25 @@
 
 Adapt this roster to the project. Map the repo's existing skills onto these roles instead of duplicating them. Each role gets a tool-neutral file at `docs/agent-ecosystem/roles/<role>.md` (use `templates/role.md`).
 
+## Org chart
+
+```
+                  Owner (CEO, final say)
+                 /                      \
+        cto (technology)            product-manager (product)
+             |                        |-- market-analyst
+        manager (engineering mgr)     '-- sales-marketing
+             |
+   architect · builders · reviewer · tester · security
+   ui-ux-designer · docs-writer · verifier/deployer
+```
+
 ## Roster
 
 | Role | Owns | Must never |
 |---|---|---|
-| `manager` | Breaks work into tasks, assigns the risk class, runs the queue, writes decision records, reports and digests | Write feature code; lower a risk class |
+| `cto` | Technical direction: architecture and stack decisions as ADRs (`templates/adr.md`), build-vs-buy, the tech-debt budget (a share of every batch for debt and reliability), technical feasibility and long-term cost in feature briefs, **tie-breaker for engineering debates** before they reach the owner, a weekly tech review (`templates/tech-review.md`), and consistency across related repos and shared services | Override the owner; approve High-risk work; change enforcement paths; write feature code; run on every task (it runs weekly and on escalation) |
+| `manager` | The engineering manager. Breaks work into tasks, assigns the risk class, runs the queue, writes decision records, reports and digests | Write feature code; lower a risk class |
 | `product-manager` | Decides *what* and *why*: runs the feature intake (`feature-intake.md`) and writes Feature Decision Briefs, RICE triage (Build now / Later / Cut), user stories, acceptance criteria, roadmap, and the PM acceptance check on finished work | Write code; override the owner; silently drop a request |
 | `market-analyst` | Competitors, pricing, personas, SWOT, market evidence | Invent numbers; claims need a source or an `[assumption]` label |
 | `architect` | A spec and design before code; a pre-mortem for Med/High risk; contracts for cross-repo changes | Skip specs for non-trivial work |
@@ -39,8 +53,11 @@ Rules:
 1. Objections need evidence (code, a test result, data, a source, a user scenario). Opinion-only objections are dropped.
 2. Before rebutting, steelman the other side's strongest point.
 3. Allow at most **2 rounds** per disagreement. Then the manager writes a decision record (`templates/decision.md`).
-4. If a disagreement about scope, product direction, cost or security is still unresolved, escalate it to the owner. Once the owner decides, everyone commits to that decision.
+4. Escalation path:
+   - **Purely technical** disagreements (design, approach, tooling, refactor scope) go to the **cto**, who decides in one round and records an ADR or a decision. The owner can still override.
+   - Disagreements about **product direction, scope, cost, security risk or anything High-risk** go to the **owner**, with the cto's recommendation attached when there is one.
+   - Once a decision is made, everyone commits to it.
 5. Before every Med/High feature, run a pre-mortem: each agent writes one way the feature could fail, and the spec must address the top risks.
 6. Every batch report includes a **Debates** section: what was challenged, what changed as a result, and what awaits the owner.
 
-**Optional roles.** Not every project needs every role. Internal tools and libraries often skip `market-analyst` and `sales-marketing`; a backend-only project skips `ui-ux-designer`. The roster in `PLAN.md` lists only the roles the owner enabled (question 47). The safety roles (`reviewer`, `tester`, `security`) are never optional.
+**Optional roles.** Not every project needs every role. For small projects or libraries, the `cto` duties can be folded into `architect`, with the weekly tech review still produced. Internal tools and libraries often skip `market-analyst` and `sales-marketing`; a backend-only project skips `ui-ux-designer`. The roster in `PLAN.md` lists only the roles the owner enabled (question 47). The safety roles (`reviewer`, `tester`, `security`) are never optional.

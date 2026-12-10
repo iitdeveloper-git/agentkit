@@ -8,7 +8,7 @@ Set these in `ecosystem.yaml` → `models`. Choose a tier per role; the concrete
 | Tier | Default roles |
 |---|---|
 | **fast/cheap** | manager routing, log summaries, digest, status reports, docs drafts, marketing drafts, intake triage |
-| **strong** | architect, reviewer, security, builders on Medium/High tasks |
+| **strong** | cto (weekly and on escalation only), architect, reviewer, security, builders on Medium/High tasks |
 | **default** | builders on Low tasks, tester, PM, market analyst |
 
 Use a different model or vendor for the builder and the reviewer. This improves review quality and also splits usage across separate quotas.

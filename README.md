@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.5.3-3b82f6?style=for-the-badge" alt="Version 0.5.3" />
-  <img src="https://img.shields.io/badge/status-beta-f59e0b?style=for-the-badge" alt="Status: beta" />
+  <img src="https://img.shields.io/badge/version-1.0.0-3b82f6?style=for-the-badge" alt="Version 1.0.0" />
+  <img src="https://img.shields.io/badge/status-stable-22c55e?style=for-the-badge" alt="Status: stable" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-22c55e?style=for-the-badge" alt="Apache 2.0 License" /></a>
 </p>
 <p align="center">

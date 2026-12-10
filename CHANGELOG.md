@@ -2,11 +2,11 @@
 
 ## Unreleased
 
-## v0.5.3 — 2026-12-11
-Production fixes from Sendrin rollout (`lessons-from-production.md` §16–17):
+## v1.0.0 — 2026-12-11
+First stable release of **IITDeveloper AgentKit** (Claude Code, Cursor, Google Antigravity, and any `AGENTS.md`-compatible tool), including all production hardening from `v0.1.0`–`v0.5.2` plus the Sendrin rollout fixes:
 - **Worktree git config isolation (`worktree`):** enable `extensions.worktreeConfig true` and set agent `user.name`/`user.email` with `git config --worktree` so agent identity never overwrites the main repo's `.git/config`.
-- **Hook event attribution & dashboard telemetry separation (`log-event`, `build-dashboard`, `run-task`, `review-task`, `run-loop`):** export `AGENT_ROLE`, `AGENT_TASK_ID`, `AGENT_MODEL`, and `AGENT_RUNTIME` on agent launch; fall back in `log-event` to `.worktrees/<TASK-ID>` in `cwd`/payload and a `session_id` → role map (or `"orchestrator"`); separate high-volume hook telemetry (`hook_posttooluse`, `session_stop`, `session_start`) from agent actions in `build-dashboard` and surface task queue counts + Sellable progress.
-- README redesign: a new branded banner (`.github/assets/banner.svg` + PNG), badges, a feature grid, a comparison table, Mermaid diagrams (phases, task flow, org chart, learning loop), a verify-target matrix, collapsible install sections, and the IITDeveloper toolkit family (DeployKit).
+- **Hook event attribution & dashboard telemetry separation (`log-event`, `build-dashboard`, `run-task`, `review-task`, `run-loop`):** export `AGENT_ROLE`, `AGENT_TASK_ID`, `AGENT_MODEL`, and `AGENT_RUNTIME` on agent launch; fall back in `log-event` to `.worktrees/<TASK-ID>` in `cwd`/payload and a `session_id` → role map (or `"orchestrator"`); separate high-volume hook telemetry (`hook_posttooluse`, `session_stop`, `session_start`) from agent actions in `build-dashboard` and surface owner overrides, guardrail blocks by agent, per-role/model scorecard, CI health per repo, open `waiting-owner` tasks, task queue counts, and Sellable progress.
+- **README redesign:** branded banner (`.github/assets/banner.svg` + PNG), badges, feature grid, comparison table, Mermaid diagrams, verify-target matrix, collapsible install sections, and DeployKit integration.
 
 ## v0.5.2 — 2026-12-11
 **Agents learn from their mistakes** (`references/quality-control.md`):

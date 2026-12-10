@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.5.0 — 2026-12-11
+AgentKit now adapts to whatever the project has, instead of assuming a GitHub + CI + E2E + dev-environment setup.
+- **New** `references/capability-profiles.md`: discover capabilities (project type, hosting, CI, tests, tools, verify target, environments, data, runtimes, team); ask **build / skip / later** for each missing one; Minimal / Standard / Full profiles; hard autonomy caps (no covering tests → no auto-merge; no CI → no Level B; Minimal → Level A); generate only what applies; lessons apply when their capability exists.
+- **Verify target** generalizes "dev deploy" by project type (dev env, package install, CLI smoke, emulator, sample data, sandbox plan, docs preview, none). The `deployer` role becomes `verifier/deployer`.
+- **Toolkits:** for GitHub CI, prefer **DeployKit** reusable workflows (pinned to a release or SHA) over hand-written pipelines; native CI for other hosts. CI files land through owner scripts, prod/UAT deploy jobs only when the owner asks, and secrets stay with the owner.
+- **Optional roles:** market/sales/UI roles can be disabled per project; reviewer, tester and security never can.
+- Question bank section K (questions 41–48); `ecosystem.yaml` gains `profile`, `capabilities`, `toolkits`, `roles_enabled`, `commands.verify`/`rollback`; the Definition of Sellable is tailored per project; editor workflows `/verify`, `/feature`.
+
 ## v0.4.1 — 2026-12-10
 More lessons from going live (`lessons-from-production.md` §11–15):
 - Phase 4 starts only after the owner merges the bootstrap PR and CI on the integration branch is green.

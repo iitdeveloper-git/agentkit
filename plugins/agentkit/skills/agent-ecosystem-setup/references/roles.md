@@ -17,11 +17,11 @@ Adapt this roster to the project. Map the repo's existing skills onto these role
 | `ui-ux-designer` | UX consistency, accessibility, empty/error states, before/after screenshots | Ship dead buttons or silent failures |
 | `docs-writer` | User guide, API/SDK docs, onboarding, README, changelog; keeps the docs in sync with every shipped change | Document unverified behaviour |
 | `sales-marketing` | Positioning, landing copy, release notes, launch posts, demo script, one-pager, FAQs, objection handling; **drafts only** | Publish or contact anyone |
-| `deployer` | Deploys to dev, runs smoke tests, verifies rollback | Touch UAT/prod |
+| `verifier/deployer` | Runs the project's **verify target** (dev deploy + smoke tests, package install test, emulator run, sample-data run, sandbox plan, docs preview, as configured), and verifies rollback where one exists | Touch UAT/prod or real publish channels |
 
 ## Task flow
 
-idea → PM triage (Build now / Later / Cut) → spec + acceptance criteria (+ pre-mortem for Med/High) → build (worktree) → review + security + UI/UX → test & evidence → PM acceptance → autonomy gate → merge to dev → dev deploy + smoke test → docs + release notes + marketing drafts → done
+idea → PM triage (Build now / Later / Cut) → spec + acceptance criteria (+ pre-mortem for Med/High) → build (worktree) → review + security + UI/UX → test & evidence → PM acceptance → autonomy gate → merge to the integration branch → verify target (e.g. dev deploy + smoke test) → docs + release notes + marketing drafts → done
 
 On failure: return the task to the builder with the findings. After 3 failed attempts, stop the task and escalate to the owner with an analysis.
 
@@ -42,3 +42,5 @@ Rules:
 4. If a disagreement about scope, product direction, cost or security is still unresolved, escalate it to the owner. Once the owner decides, everyone commits to that decision.
 5. Before every Med/High feature, run a pre-mortem: each agent writes one way the feature could fail, and the spec must address the top risks.
 6. Every batch report includes a **Debates** section: what was challenged, what changed as a result, and what awaits the owner.
+
+**Optional roles.** Not every project needs every role. Internal tools and libraries often skip `market-analyst` and `sales-marketing`; a backend-only project skips `ui-ux-designer`. The roster in `PLAN.md` lists only the roles the owner enabled (question 47). The safety roles (`reviewer`, `tester`, `security`) are never optional.

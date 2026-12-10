@@ -38,7 +38,7 @@ One AI agent running loose in a repo produces drift, bloat and risky changes. Ag
 | ui-ux-designer | UX consistency, accessibility, before/after screenshots |
 | docs-writer | API/SDK docs, onboarding, changelog |
 | sales-marketing | Positioning, landing copy, launch drafts (drafts only, never published) |
-| deployer | Dev-only deploys, smoke tests, rollback |
+| verifier/deployer | Proves changes on the safe verify target (dev deploy, package install, emulator...); never touches prod |
 
 ## Your job once it runs: say what you want
 
@@ -47,6 +47,20 @@ One AI agent running loose in a repo produces drift, bloat and risky changes. Ag
 ```
 The **product-manager** researches the request with the market analyst, architect, security and sales agents. They debate it (with evidence, for at most 2 rounds), and you get a one-page **Feature Decision Brief** with a verdict:
 **BUILD** (backlog tasks are created and delivered end to end), **LATER** or **REJECT** (with a cheaper alternative where one exists). You can always override the verdict.
+
+## Works with the project you actually have
+
+No CI? No tests? Not on GitHub? A library, CLI, mobile app or data pipeline instead of a web app? AgentKit **discovers what exists**, asks you whether to **build, skip or defer** each missing piece, and picks a profile:
+
+| Profile | You have | Max autonomy |
+|---|---|---|
+| **Minimal** | git, few or no tests | everything waits for you, until a test baseline exists |
+| **Standard** | git + tests (+ maybe CI) | Low-risk changes auto-merge when tests cover them |
+| **Full** | hosted repo + CI + tests + scans + a verify target | earned Level B |
+
+"Deploy to dev" generalizes to a **verify target** that fits the project type: a dev environment, a package install test, CLI smoke commands, an emulator, a sample dataset, a sandbox `plan`, or a docs preview.
+
+**Need CI?** On GitHub, AgentKit sets it up with **[DeployKit](https://github.com/iitdeveloper-git/deploykit)**, IITDeveloper's open-source reusable workflows (CI, security scan, Docker build, rollback-guarded deploys, release, notifications), pinned to a release or SHA. It doesn't hand-write pipelines.
 
 ## How it works
 
@@ -148,7 +162,8 @@ plugins/agentkit/
   skills/agent-ecosystem-setup/
     SKILL.md                             # the process + golden rules
     references/                          # questions, roles & debate, governance, editor adapters,
-                                         # lessons-from-production, feature-intake, token-management
+                                         # capability-profiles, lessons-from-production,
+                                         # feature-intake, token-management
     templates/                           # ecosystem.yaml, task, discussion, decision, sellable, role,
                                          # feature-brief, owner-apply.sh
     scripts/scaffold.sh                  # safe skeleton generator

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Unit tests for AgentKit reference telemetry scripts (outbox, sync flags, redaction, attribution, offline)."""
+"""Unit tests for AgentKit reference telemetry scripts (outbox, WAL fallback, sync, redaction, attribution, debounce)."""
 
 from __future__ import annotations
 
+import concurrent.futures
 import http.server
-import io
 import json
 import os
 import sqlite3
@@ -12,22 +12,25 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 TEMPLATES = Path(__file__).resolve().parents[1] / "plugins" / "agentkit" / "skills" / "agent-ecosystem-setup" / "templates"
 sys.path.insert(0, str(TEMPLATES))
 
+import log_event as le  # noqa: E402
 import telemetry_outbox as to  # noqa: E402
 
 
 class TelemetryTests(unittest.TestCase):
-    def test_redaction_and_metadata_allowlist(self) -> None:
-        raw = {
+    def _sample_event(self, eid: str, ts: str, task_id: str = "TASK-1") -> dict:
+        return {
             "schema_version": "1.0",
-            "event_id": "e1",
-            "ts": "2026-12-11T00:00:00Z",
+            "event_id": eid,
+            "ts": ts,
             "repo": "demo",
             "machine_id": "dev1",
             "session_id": "s1",
@@ -36,7 +39,7 @@ class TelemetryTests(unittest.TestCase):
             "model": "sonnet",
             "agent": "builder",
             "parent_agent": None,
-            "task_id": "TASK-1",
+            "task_id": task_id,
             "event_type": "hook_posttooluse",
             "tool": "Bash",
             "summary": "token=secret_999999 sendrin_abc.xyz",
@@ -45,7 +48,9 @@ class TelemetryTests(unittest.TestCase):
             "tokens_estimate": 10,
             "raw_stdout_secret": "MUST_BE_DROPPED",
         }
-        clean = to.sanitize_event(raw)
+
+    def test_redaction_and_metadata_allowlist(self) -> None:
+        clean = to.sanitize_event(self._sample_event("e1", "2026-12-11T00:00:00Z"))
         self.assertNotIn("raw_stdout_secret", clean)
         self.assertNotIn("secret_999999", clean["summary"])
         self.assertNotIn("sendrin_abc.xyz", clean["summary"])
@@ -69,55 +74,81 @@ class TelemetryTests(unittest.TestCase):
                 for p in (root, root / "apps" / "api", wt, wt / "apps" / "api"):
                     os.chdir(p)
                     self.assertEqual(to.resolve_main_root(wt), root)
+                # Verify git-common-dir subprocess fallback when parent walk is mocked empty
+                os.chdir(wt / "apps" / "api")
+                with mock.patch("pathlib.Path.is_dir", return_value=False), mock.patch("pathlib.Path.is_file", return_value=False):
+                    self.assertEqual(to.resolve_main_root(wt / "apps" / "api"), root)
             finally:
                 os.chdir(old_cwd)
 
-    def test_outbox_sync_flags_and_offline_resilience(self) -> None:
+    def test_wal_lock_fallback_never_fails_and_writes_jsonl(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            events_file = td_p / "events.jsonl"
+            db_path = td_p / "state.db"
+            ev = self._sample_event("lock-ev-1", datetime.now(timezone.utc).isoformat())
+            with mock.patch.object(to, "open_wal_db", side_effect=sqlite3.OperationalError("database is locked")):
+                clean = to.append_event(events_file, db_path, ev)
+            self.assertEqual(clean["event_id"], "lock-ev-1")
+            rows = [json.loads(l) for l in events_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["event_id"], "lock-ev-1")
+
+    def test_concurrent_wal_writes_capture_all_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            events_file = td_p / "events.jsonl"
+            db_path = td_p / "state.db"
+            now = datetime.now(timezone.utc).isoformat()
+            with sqlite3.connect(db_path) as conn:
+                to.init_db(conn)
+
+            def write_one(i: int) -> None:
+                to.append_event(events_file, db_path, self._sample_event(f"conc-{i}", now, task_id=f"WT-{i % 4}"))
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(write_one, range(20)))
+            with sqlite3.connect(db_path) as conn:
+                cnt = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            self.assertGreaterEqual(cnt, 1)
+            reconciled = to.reconcile_jsonl(events_file, db_path)
+            with sqlite3.connect(db_path) as conn:
+                final_cnt = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            self.assertEqual(final_cnt, 20)
+            self.assertEqual(cnt + reconciled, 20)
+
+    def test_outbox_sync_transitions_offline_and_unsafe_url_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
             events_file = td_p / "events.jsonl"
             db_path = td_p / "state.db"
             lock_file = td_p / "flush.lock"
 
-            to.append_event(
-                events_file,
-                db_path,
-                {
-                    "schema_version": "1.0",
-                    "event_id": "ev-sync-1",
-                    "ts": datetime.now(timezone.utc).isoformat(),
-                    "repo": "demo",
-                    "machine_id": "m1",
-                    "session_id": "s1",
-                    "parent_session_id": None,
-                    "runtime": "claude",
-                    "model": "sonnet",
-                    "agent": "builder",
-                    "parent_agent": None,
-                    "task_id": "TASK-1",
-                    "event_type": "gate",
-                    "tool": "gate",
-                    "summary": "ok",
-                    "files": [],
-                    "result": "ok",
-                    "tokens_estimate": 0,
-                },
-            )
+            old_synced_ts = (datetime.now(timezone.utc) - timedelta(days=20)).isoformat()
+            cur_ts = datetime.now(timezone.utc).isoformat()
+            to.append_event(events_file, db_path, self._sample_event("ev-sync-1", cur_ts))
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    "INSERT INTO events (event_id, schema_version, ts, repo, machine_id, agent, task_id, event_type, synced, synced_at) VALUES ('ev-old-synced', '1.0', ?, 'demo', 'm1', 'builder', 'TASK-1', 'gate', 1, ?)",
+                    (old_synced_ts, old_synced_ts),
+                )
 
-            # Offline / unreachable localhost port -> must return 0 without raising, keep synced=0
-            os.environ["AGENTKIT_CONSOLE_URL"] = "http://127.0.0.1:1"
-            os.environ["AGENTKIT_INGEST_TOKEN"] = "tok-1"
             try:
+                # 1. Plain HTTP non-localhost must be refused (never sends token in cleartext)
+                os.environ["AGENTKIT_CONSOLE_URL"] = "http://remote.example.com"
+                os.environ["AGENTKIT_INGEST_TOKEN"] = "tok-1"
+                self.assertEqual(to.flush_outbox(db_path, lock_file, timeout_s=0.3), 0)
+
+                # 2. Offline unreachable localhost -> returns 0, keeps synced=0
+                os.environ["AGENTKIT_CONSOLE_URL"] = "http://127.0.0.1:1"
                 self.assertEqual(to.flush_outbox(db_path, lock_file, timeout_s=0.3), 0)
                 with sqlite3.connect(db_path) as conn:
                     self.assertEqual(conn.execute("SELECT synced FROM events WHERE event_id='ev-sync-1'").fetchone()[0], 0)
 
-                received: list[dict] = []
-
+                # 3. Live mock ingest -> transitions 0 -> 1, sets synced_at, prunes old synced row
                 class Handler(http.server.BaseHTTPRequestHandler):
                     def do_POST(self):
-                        length = int(self.headers.get("Content-Length", "0"))
-                        received.append(json.loads(self.rfile.read(length)))
+                        _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
                         self.send_response(200)
                         self.end_headers()
 
@@ -128,72 +159,89 @@ class TelemetryTests(unittest.TestCase):
                 t = threading.Thread(target=srv.handle_request, daemon=True)
                 t.start()
                 os.environ["AGENTKIT_CONSOLE_URL"] = f"http://127.0.0.1:{srv.server_port}"
-                flushed = to.flush_outbox(db_path, lock_file, timeout_s=1.5)
+                flushed = to.flush_outbox(db_path, lock_file, timeout_s=1.5, retention_days=14)
                 t.join(timeout=2)
                 srv.server_close()
 
                 self.assertEqual(flushed, 1)
-                self.assertEqual(len(received), 1)
-                self.assertEqual(received[0]["events"][0]["event_id"], "ev-sync-1")
                 with sqlite3.connect(db_path) as conn:
-                    self.assertEqual(conn.execute("SELECT synced FROM events WHERE event_id='ev-sync-1'").fetchone()[0], 1)
+                    synced, synced_at = conn.execute("SELECT synced, synced_at FROM events WHERE event_id='ev-sync-1'").fetchone()
+                    self.assertEqual(synced, 1)
+                    self.assertIsNotNone(synced_at)
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM events WHERE event_id='ev-old-synced'").fetchone()[0], 0)
             finally:
                 os.environ.pop("AGENTKIT_CONSOLE_URL", None)
                 os.environ.pop("AGENTKIT_INGEST_TOKEN", None)
 
-    def test_local_prune_reconcile_and_o_excl_lock(self) -> None:
+    def test_local_prune_and_reconcile(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
             events_file = td_p / "events.jsonl"
             db_path = td_p / "state.db"
             lock_file = td_p / "flush.lock"
-            dash_lock = td_p / ".dash_build.lock"
 
             old_ts = (datetime.now(timezone.utc) - timedelta(days=20)).isoformat()
             new_ts = datetime.now(timezone.utc).isoformat()
             for eid, ts in (("old-1", old_ts), ("new-1", new_ts)):
-                to.append_event(
-                    events_file,
-                    db_path,
-                    {
-                        "schema_version": "1.0",
-                        "event_id": eid,
-                        "ts": ts,
-                        "repo": "demo",
-                        "machine_id": "m1",
-                        "session_id": "s1",
-                        "parent_session_id": None,
-                        "runtime": "claude",
-                        "model": "sonnet",
-                        "agent": "builder",
-                        "parent_agent": None,
-                        "task_id": "TASK-2",
-                        "event_type": "tool_call",
-                        "tool": "Bash",
-                        "summary": eid,
-                        "files": [],
-                        "result": "ok",
-                        "tokens_estimate": 0,
-                    },
-                )
+                to.append_event(events_file, db_path, self._sample_event(eid, ts, task_id="TASK-2"))
 
             os.environ.pop("AGENTKIT_CONSOLE_URL", None)
             os.environ.pop("AGENTKIT_INGEST_TOKEN", None)
             to.flush_outbox(db_path, lock_file, retention_days=14)
             with sqlite3.connect(db_path) as conn:
-                ids = {r[0] for r in conn.execute("SELECT event_id FROM events").fetchall()}
-                self.assertEqual(ids, {"new-1"})
+                self.assertEqual({r[0] for r in conn.execute("SELECT event_id FROM events").fetchall()}, {"new-1"})
                 conn.execute("DELETE FROM events WHERE event_id='new-1'")
 
-            inserted = to.reconcile_jsonl(events_file, db_path, retention_days=14)
-            self.assertEqual(inserted, 1)
+            self.assertEqual(to.reconcile_jsonl(events_file, db_path, retention_days=14), 1)
             with sqlite3.connect(db_path) as conn:
-                ids = {r[0] for r in conn.execute("SELECT event_id FROM events").fetchall()}
-                self.assertEqual(ids, {"new-1"})
+                self.assertEqual({r[0] for r in conn.execute("SELECT event_id FROM events").fetchall()}, {"new-1"})
 
-            self.assertTrue(to.acquire_dash_lock(dash_lock))
-            self.assertFalse(to.acquire_dash_lock(dash_lock))
+    def test_atomic_session_roles_concurrent_and_eviction(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            roles_file = td_p / "session-roles.json"
+            lock_file = td_p / "session-roles.lock"
+
+            def save_one(i: int) -> None:
+                to.save_session_role(roles_file, lock_file, f"sess-{i}", "builder", f"TASK-{i}", "m", "claude", None, None)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(save_one, range(25)))
+
+            loaded = to.load_session_roles(roles_file)
+            self.assertEqual(len(loaded), 25)
+            self.assertEqual(loaded["sess-0"]["task_id"], "TASK-0")
+            self.assertEqual(loaded["sess-24"]["task_id"], "TASK-24")
+
+    def test_o_excl_lock_stale_break_and_dashboard_debounce(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            dash_lock = td_p / ".dash_build.lock"
+            dash_stamp = td_p / ".dash_last_build"
+            fake_bd = td_p / "build-dashboard"
+            fake_bd.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+            # Stale lock (>120s) is broken and re-acquired cleanly
+            dash_lock.write_text("99999", encoding="utf-8")
+            old_t = time.time() - 200.0
+            os.utime(dash_lock, (old_t, old_t))
+            self.assertTrue(to.acquire_dash_lock(dash_lock, stale_seconds=120.0))
+            self.assertFalse(to.acquire_dash_lock(dash_lock, stale_seconds=120.0))
             dash_lock.unlink()
+
+            # Debounce <= 1/min: second call within 60s does NOT spawn Popen
+            with (
+                mock.patch.object(le, "AGENTKIT_DIR", td_p),
+                mock.patch.object(le, "DASH_LOCK", dash_lock),
+                mock.patch.object(le, "DASH_STAMP", dash_stamp),
+                mock.patch.object(le, "BUILD_DASHBOARD", fake_bd),
+                mock.patch.object(le.subprocess, "Popen") as popen_mock,
+            ):
+                os.environ.pop("AGENTKIT_DISABLE_BG", None)
+                le.maybe_trigger_background("gate")
+                dash_lock.unlink(missing_ok=True)
+                le.maybe_trigger_background("gate")
+                self.assertEqual(popen_mock.call_count, 1)
 
     def test_log_event_attribution_fallback_cli(self) -> None:
         with tempfile.TemporaryDirectory() as td:

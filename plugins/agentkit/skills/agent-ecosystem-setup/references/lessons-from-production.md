@@ -115,3 +115,17 @@ Auto-merge requires every check to be green. CI can turn red on the default bran
 - **Dependency alerts can be disabled** on a repo (the API returns 403/404), which leaves a blind spot. In Phase 0, check that alerts are enabled in every repo and ask the owner to turn them on.
 - **`npm audit fix` / lockfile refreshes can bump framework minor versions** (e.g. Next.js 16.4 → 16.5). Treat any dependency upgrade as Medium risk with full E2E, even when the task was "just a security fix".
 - **The reviewer and the gate must run on the final state.** After review-requested changes, re-run the full gate before the task moves to waiting-owner.
+
+## 16. Worktree git config isolation
+**What happened:** `scripts/agents/worktree` ran `git -C "$WT_PATH" config user.name ...` without `--worktree` (and without `extensions.worktreeConfig true`). By default, git worktrees share `.git/config`, so setting the agent identity in a worktree overwrote the main repo's `user.name`/`user.email` and caused owner commits to appear under the agent's identity.
+
+**Rule:** when creating a task worktree, enable `git -C "$TARGET_ROOT" config extensions.worktreeConfig true` and always set identity with `git -C "$WT_PATH" config --worktree user.name ...` and `user.email ...`. Never run plain `git config` for identity inside a worktree. Verify in Phase 3 by creating and removing a test worktree (`WT-ID-TEST`) and confirming the main repo's `git config user.name` is unchanged.
+
+## 17. Hook event attribution and dashboard telemetry separation
+**What happened:** editor hooks (`PostToolUse`, `Stop`, `SessionStart`) fired without `AGENT_ROLE` or `AGENT_TASK_ID` in their environment, so ~93% of logged events (787/846) were recorded as `agent=unknown, task=unassigned`. That broke per-agent scorecards, coaching, and token ledgers, and drowned out real events in the dashboard.
+
+**Rules:**
+- `run-task`, `review-task`, and `run-loop` must export `AGENT_ROLE`, `AGENT_TASK_ID`, `AGENT_MODEL`, and `AGENT_RUNTIME` for every agent process they start.
+- `log-event` must fall back when hook env vars are missing: infer `task_id` from `.worktrees/<TASK-ID>/...` in `cwd` or the hook payload, and infer `agent` from a `session_id` → role map written at session start (or `"orchestrator"` for the main coordinator session); only then fall back to `"unknown"` / `"unassigned"`.
+- `build-dashboard` must separate high-volume hook telemetry (`hook_posttooluse`, `session_stop`, `session_start`) from agent action events by default (with a toggle or summary count), and include panels for owner overrides, guardrail blocks by agent, per-role/model scorecard, CI health per repo, open `waiting-owner` tasks, Task Queue counts, and Definition of Sellable %.
+- Verify in Phase 3 by running a dummy task in a worktree and confirming its hook events are attributed to the expected `agent` and `task_id`.

@@ -5,10 +5,12 @@ Each adapter is configuration only. Every check, log write or action calls a Lay
 ## What every adapter must wire
 1. A **pre-action hook** → `scripts/agents/guard-check` (it blocks and logs disallowed actions).
 2. A **post-action hook** → `scripts/agents/log-event` (it logs tool calls and file changes).
-3. **Session start/stop** → `log-event` (records the session ID and runtime so transcripts can be found later).
+3. **Session start/stop** → `log-event` (records the session ID and runtime so transcripts can be found later, and writes the `session_id` → role map for attribution).
 4. **Role definitions**, each pointing at `docs/agent-ecosystem/roles/<role>.md`.
 5. **Workflows/commands** for the task flow: `/triage`, `/spec`, `/build-task`, `/review`, `/test-task`, `/verify`, `/feature`, `/daily-digest`, each of which calls `run-task` / `review-task` / `verify` / `status-report`.
 6. **Permissions** that mirror the guardrails (deny lists for protected paths and commands).
+
+`run-task`, `review-task`, and `run-loop` must export `AGENT_ROLE`, `AGENT_TASK_ID`, `AGENT_MODEL`, and `AGENT_RUNTIME` for every agent process they start. When those env vars are absent in hook invocations, `log-event` infers `task_id` from `.worktrees/<TASK-ID>/...` in `cwd`/payload and `agent` from the `session_id` → role map (or `"orchestrator"` for the main session) before falling back to `"unknown"`.
 
 ## Known editors (verify the details against current docs)
 - **Google Antigravity**: workspace hooks file, workspace rules (markdown), workflows (markdown, invoked as slash commands), skills, subagents and permissions. Global rules live in the user's home config.

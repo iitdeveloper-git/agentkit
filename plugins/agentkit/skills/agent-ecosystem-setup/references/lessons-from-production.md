@@ -1,0 +1,84 @@
+# Lessons from production
+
+These lessons come from running this ecosystem on a real, production-bound SaaS project. Each one is a failure mode that actually happened or nearly happened. Apply all of them by default.
+
+## 1. Agents must not be able to weaken their own guardrails
+**What happened:** at first only `guard-check` and `install-hooks` were protected. An agent freely edited `run-loop`, which holds the auto-merge refusal logic, and `AGENTS.md`, which holds the rules.
+
+**Rule:** the **enforcement paths** are always High risk, and `guard-check` enforces this itself (not only the docs):
+`scripts/agents/` (the whole folder), `.git/hooks/`, the editor hook/settings files (e.g. `.agents/hooks.json`, `.claude/settings.json`), `.github/workflows/`, `.github/CODEOWNERS`, `AGENTS.md`, the protection docs, and `ecosystem.yaml`.
+`run-loop` never auto-merges a diff that touches any of them, at any autonomy level.
+
+## 2. No self-approval
+**What happened:** the first "approval" mechanism was an environment variable (`AGENT_ENFORCEMENT_APPROVED=1`), which the agent could set itself.
+
+**Rule:**
+- The override variable may only be set by the owner in the owner's own shell. Agents never set it (this goes in `AGENTS.md`).
+- Every use of the override is logged as an `enforcement_override` event and listed at the top of the daily digest.
+- Use `CODEOWNERS` for the enforcement paths, enforced by branch protection where the hosting plan allows it.
+- An environment variable is a convenience, not an approval. Real approval is the owner applying the change (see §3).
+
+## 3. Owner scripts: the agent prepares, the owner applies
+Changes to enforcement paths are delivered as `/tmp/owner-apply-N.sh`, a script outside the repo that the owner reviews and runs. Several early scripts had dangerous bugs, so every owner script must follow the **Owner Script Standard** (also put it in `AGENTS.md`):
+
+1. `set -euo pipefail`. **Quoted heredocs only** (`<<'PY'`). Pass values in through environment variables.
+   *Real bug:* an unquoted heredoc made bash expand a test string `$(git push origin dev)`, so it would have run a **real push** before Python even started.
+2. No shell-expandable strings (`$(...)`, backticks, `${...}`) anywhere bash could expand them.
+3. Exact, checked replacements: fail loudly if the target isn't found and the new text isn't already present. Watch for these traps:
+   - `new in txt` is always true when `new == ""`, so deletions silently do nothing.
+   - Writing a whole file destroys any existing content. Merge into existing files instead.
+4. **Idempotent**: a second run changes nothing and doesn't fail on existing tags, branches or worktrees.
+5. Never use `--force` (only `--force-with-lease`, and only when the owner asked). Never push to `main`/`dev`, never read `.env`, never touch the owner's uncommitted work. Owner commits use the owner's git identity.
+6. Order: apply to the working tree → verify → show `git diff --stat` + `git diff` → confirm → commit → confirm → push.
+7. Verify real results: `py_compile`, YAML parse, run the changed scripts in safe modes, `grep`/`tail` for exact expected lines. Tests that expect a block must assert the **specific block message**, not just a non-zero exit (a crash also exits non-zero).
+8. **Self-verify before showing the script to the owner:** `bash -n` + `shellcheck`, then a **2-pass dry run** in a temp clone with no remote (pass 2 proves idempotency). Show the script, the shellcheck result and both dry-run outputs.
+
+Template: `templates/owner-apply.sh`.
+
+## 4. Push detection is harder than it looks
+`guard-check` initially used a regex like `git push .* main`. It was bypassable and also produced false positives. A robust check:
+- matches the **target ref** exactly (`main`, `dev`, `refs/heads/...`, the right-hand side of `src:dst`), after stripping a leading `+`
+- resolves `HEAD`/`@` to the current branch, and blocks a bare `git push` while on a protected branch
+- blocks `--all` and `--mirror`
+- splits chained commands (`&&`, `||`, `;`, `|`, newlines) and inspects `$(...)` and backtick subcommands
+- accepts global options before the subcommand (`git -C dir push`, `git -c k=v push`, `git --git-dir=... push`, `command git push`)
+- allows branch names that merely contain a protected word (`feat/dev-postgres`, `feat/main-page`)
+
+The `pre-push` hook (which checks the real `remote_ref`) is the backstop. Keep both.
+
+## 5. When the hosting plan has no branch protection (e.g. GitHub Free, private repos)
+Branch protection, enforced CODEOWNERS and environment reviewers may simply be unavailable on the plan. Record this as a decision (Layer 2 = "partial — pending paid plan") and add compensating controls:
+- **PR-only auto-merge:** merge only via a PR into the integration branch, and only when **every** check is `COMPLETED` with conclusion in {SUCCESS, NEUTRAL, SKIPPED}. Pending checks have an empty conclusion and must count as **not green**. Handle both CheckRun and StatusContext entries.
+- **Deploy actor lock:** in every prod/UAT deploy workflow, add an `authorize` job that fails unless both `github.actor` **and** `github.triggering_actor` are the owner. Every other job must transitively `needs: authorize` (verify the job graph programmatically). Check jobs that use `if: always()`/`failure()`, because they can run even when `authorize` fails.
+- **Drift audit** in the daily digest: run `git fetch`, then `git log --first-parent origin/main origin/dev` (without `--first-parent`, every commit inside a PR gets flagged), flag commits that didn't come from a merged PR, unexpected authors, and agent-authored enforcement changes. Treat the hosting service's merge committer (e.g. `GitHub <noreply@github.com>`) as expected.
+
+## 6. CI enforcement checks must not pass vacuously
+- `actions/checkout` defaults to a shallow clone. Use `fetch-depth: 0`.
+- Compute the PR commits from `pull_request.base.sha..head.sha` with `--no-merges`. Running `diff-tree` on a merge commit lists no files.
+- **Fail** if the PR changed files but 0 commits/files were examined.
+- Bootstrap exemptions (the PR that introduces the ecosystem itself) must be keyed to the **PR number plus a pinned cutoff SHA** (`git merge-base --is-ancestor`), **never to a branch name**, because anyone can create a branch with that name. Merge the bootstrap PR quickly to close the window.
+- Ongoing rule: commits that touch enforcement paths must carry the owner's git identity; agent-identity commits fail CI.
+
+## 7. Identity: agent vs owner
+If agents use the owner's GitHub token, GitHub cannot tell them apart: the actor lock only stops *other* accounts. Mitigations, in order of strength:
+1. A distinct agent **git identity** per worktree (e.g. `Org Agent <agent@org>`), set from `ecosystem.yaml`. This doesn't add security, but it makes the history and the drift audit readable.
+2. Record the limitation as a decision.
+3. A separate **bot account** with a repo-scoped token is a **prerequisite for promotion to Level B**.
+
+## 8. Dev must match production
+Running dev on SQLite while production uses Postgres hides migration and engine bugs. Dev uses the production DB engine, runs migrations on every `deploy-dev`, and the rollback drill includes migrations. Auto-detect `docker compose` / `podman compose`, and check the health endpoints (`/health/live`, `/health/ready`).
+
+## 9. Stale integration branches
+The integration branch (`dev`) can turn out to be far behind `main` (in one case, more than 1,000 commits) with a few unique legacy commits. Don't touch it blindly:
+1. Run `git log origin/main..origin/dev` and list the unique commits.
+2. Check whether each one is already covered on `main`.
+3. The owner archives it (`git tag archive/<branch>-legacy-<date>`), then resets with `--force-with-lease`. An agent never does this.
+
+## 10. Other repeat offenders
+- **Dirty worktrees:** never remove a worktree that has untracked or uncommitted files. Skip it, report it, and create a triage task.
+- **The owner's WIP in related repos** (shared auth/IAM): agents use separate worktrees from `origin/main` and never stash or commit the owner's work.
+- **Workflow file names differ between repos** (`deploy-prod.yml` vs `deploy-production.yml`). Verify the real names before writing guards.
+- **Hooks aren't versioned** (`.git/hooks`). `gate` and `run-loop` refuse to run when the hooks are missing or not executable.
+- **Reviewer scope creep:** the reviewer reviews against the task's scope. Out-of-scope findings become backlog items, not `CHANGES_REQUESTED`.
+- **Dependency alerts:** critical/high Dependabot (or equivalent) alerts block "sellable". Triage them for reachability and make tasks out of them.
+- **Secret-scanner false positives:** ignore only the exact finding fingerprint, never a whole rule or a whole file.

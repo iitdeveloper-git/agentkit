@@ -21,11 +21,14 @@ The design works with any AI editor. All logic lives in plain scripts and markdo
 8. Never fabricate market data, statistics, quotes or testimonials. Cite a source or label the claim `[assumption]`.
 9. Never publish, post, email or contact anyone externally. Marketing, sales and legal output is drafts only.
 10. Never raise your own autonomy level, and never lower a task's risk class to avoid an approval.
+11. Never weaken your own guardrails. Changes to the **enforcement paths** (agent scripts, hooks, CI workflows, CODEOWNERS, `AGENTS.md`, `ecosystem.yaml`) are always High risk, are never auto-merged, and reach the repo only through an **owner script** that the owner reviews and runs (`templates/owner-apply.sh`).
+12. Never self-approve. Override variables are set only by the owner, in the owner's own shell, and every use is logged.
+13. Self-verify every script you hand to the owner (`bash -n`, `shellcheck`, a 2-pass dry run in a clone with no remote) before showing it.
 
 ## Phases
 
 ### Phase 0: Assess (read-only)
-Map the stack, docs, test setup (run the tests and record the baseline), build/deploy setup (env var names only), git state (branches, worktrees, uncommitted changes), existing agent configs and skills, and related repos (shared auth/IAM, SDKs, infra). Output a short **Repo Assessment**: what the project is, the stack, done/half-done/missing work, the test baseline, deploy status, risks.
+Read `references/lessons-from-production.md` first: it lists the failure modes to design against. Then map the stack, docs, test setup (run the tests and record the baseline), build/deploy setup (env var names only), git state (branches, worktrees, uncommitted changes), existing agent configs and skills, and related repos (shared auth/IAM, SDKs, infra). Output a short **Repo Assessment**: what the project is, the stack, done/half-done/missing work, the test baseline, deploy status, risks.
 
 ### Phase 1: Ask
 Ask the question bank in `references/questions.md` in **one numbered batch**, with a suggested default for every question, so the owner can reply "default". Ask only what the code cannot answer. Follow up on unclear answers about costly or irreversible choices.
@@ -50,14 +53,17 @@ Build the three layers in `references/governance.md`:
 You can start from `scripts/scaffold.sh` (it creates the folders and templates without overwriting existing files). Then run the **3-level guardrail self-test** (editor adapter, plain git with no AI involved, CI on a test PR), and run a **dry run** of one small low-risk task end to end. Show the evidence.
 
 ### Phase 4: Execute
-Run the backlog at the current autonomy level (start at **Level C**). Each batch produces a report with Debates, Waiting-for-owner and metrics sections. Update the Definition of Sellable progress, the lessons log and the decisions log. Stop at any stop condition. When the Definition of Sellable reaches 100%, present a "ready to sell" report. The production launch is always the owner's manual decision.
+Run the backlog at the current autonomy level (start at **Level C**). New owner requests come in through the feature intake (`references/feature-intake.md`): the PM researches and debates them, then returns a Feature Decision Brief with a BUILD / LATER / REJECT verdict that the owner can override. Keep costs within budget using `references/token-management.md`. Each batch produces a report with Debates, Waiting-for-owner and metrics sections. Update the Definition of Sellable progress, the lessons log and the decisions log. Stop at any stop condition. When the Definition of Sellable reaches 100%, present a "ready to sell" report. The production launch is always the owner's manual decision.
 
 ## Reference files
 - `references/questions.md`: the Phase 1 question bank (A–I)
 - `references/roles.md`: the agent roster, the task flow, the debate protocol
 - `references/governance.md`: the 3 layers, guardrails, risk classes, autonomy levels, logging, stop conditions
 - `references/editor-adapters.md`: how to wire Antigravity, Claude Code and other editors
-- `templates/`: ecosystem.yaml, task file, discussion thread, decision record, Definition of Sellable, role file
+- `references/lessons-from-production.md`: real failure modes and the rules that prevent them (read this first)
+- `references/feature-intake.md`: "I want X" → research → debate → verdict → delivery
+- `references/token-management.md`: model tiers, context hygiene, budgets, usage-limit pause/resume
+- `templates/`: ecosystem.yaml, task file, discussion thread, decision record, Definition of Sellable, role file, feature brief, owner-apply.sh
 - `scripts/scaffold.sh`: creates the skeleton safely (it never overwrites files)
 
 ## Communication

@@ -52,3 +52,11 @@ Ask all of these in one numbered batch, grouped by letter. Give a suggested defa
 31. Who else consumes those shared services? (Shared services stay generic and multi-product, use versioned contracts, and keep backward compatibility.)
 32. Is there uncommitted work in any of these repos that agents must not touch?
 33. Will this ecosystem be reused in other projects later? (Default: yes. Keep everything project-specific in `ecosystem.yaml`.)
+
+## J. Hosting, identity and security posture
+34. Which hosting plan are the repos on? Are branch protection, enforced CODEOWNERS and deployment environment reviewers available? (If not, use the compensating controls in `lessons-from-production.md` §5.)
+35. What is the owner's exact git identity (name/email) used for owner-applied enforcement changes?
+36. Will agents use the owner's hosting token for now, or a separate bot account (required before Level B)? What git identity should agent commits use?
+37. Are there open dependency/security alerts (e.g. Dependabot) in these repos? (Critical/high alerts become tasks and block "sellable".)
+38. Does dev run the same database engine as production? If not, add a task to switch it early.
+39. What are the exact deploy workflow file names in each repo?

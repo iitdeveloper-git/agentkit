@@ -40,6 +40,14 @@ One AI agent running loose in a repo produces drift, bloat and risky changes. Ag
 | sales-marketing | Positioning, landing copy, launch drafts (drafts only, never published) |
 | deployer | Dev-only deploys, smoke tests, rollback |
 
+## Your job once it runs: say what you want
+
+```
+/feature Customers want delivery reports on WhatsApp
+```
+The **product-manager** researches the request with the market analyst, architect, security and sales agents. They debate it (with evidence, for at most 2 rounds), and you get a one-page **Feature Decision Brief** with a verdict:
+**BUILD** (backlog tasks are created and delivered end to end), **LATER** or **REJECT** (with a cheaper alternative where one exists). You can always override the verdict.
+
 ## How it works
 
 ```
@@ -56,10 +64,20 @@ Each phase stops and waits for your approval.
 2. **Enforcement**: git hooks + CI + branch protection. These work no matter which editor, agent or person wrote the code.
 3. **Adapters**: thin configs for each editor that only call the core scripts.
 
+### Built-in lessons from production
+AgentKit ships with the failure modes we hit running it on a real SaaS project, together with the rules that prevent them (`references/lessons-from-production.md`):
+- agents can't weaken or self-approve their own guardrails; enforcement changes reach the repo only through reviewed **owner scripts** (a self-verified template is included)
+- hardened push detection, non-vacuous CI checks, and bootstrap exemptions pinned to a PR number + SHA
+- a fallback for hosting plans without branch protection: PR-only merges on fully completed green checks, a deploy actor lock, and a daily drift audit
+- agent vs owner identity, dev/prod database parity, stale integration branches, and dependency alerts as "sellable" blockers
+
+### Token management
+Model tiers per role, strict context hygiene, a per-task token ledger with outlier flags, daily budgets, and pause/resume on usage limits (`references/token-management.md`).
+
 ### Autonomy levels
 - **C (start)**: low-risk work (tests, docs, small fixes) ships to dev automatically. Everything else waits for you.
-- **B (earned)**: medium-risk work goes into one batch approval per day, and night runs are allowed. Promotion happens only with your approval, after ≥ 20 tasks, ≤ 15% rejections and zero incidents.
-- **High-risk** work (auth, payments, data, secrets, deploy workflows, scope changes) is always manual.
+- **B (earned)**: medium-risk work goes into one batch approval per day, and night runs are allowed. Promotion happens only with your approval, after ≥ 20 tasks, ≤ 15% rejections, zero incidents, and a separate bot account for the agents.
+- **High-risk** work (auth, payments, data, secrets, deploy workflows, scope changes, and any change to the agents' own guardrails) is always manual.
 
 ## Install
 
@@ -129,13 +147,16 @@ plugins/agentkit/
   .antigravity-plugin/plugin.json        # Antigravity manifest
   skills/agent-ecosystem-setup/
     SKILL.md                             # the process + golden rules
-    references/                          # question bank, roles & debate, governance, editor adapters
-    templates/                           # ecosystem.yaml, task, discussion, decision, sellable, role
+    references/                          # questions, roles & debate, governance, editor adapters,
+                                         # lessons-from-production, feature-intake, token-management
+    templates/                           # ecosystem.yaml, task, discussion, decision, sellable, role,
+                                         # feature-brief, owner-apply.sh
     scripts/scaffold.sh                  # safe skeleton generator
 ```
 
 ## Roadmap
-- [ ] Reference implementations of the core scripts (guard-check, log-event, gate, run-loop, dashboard), extracted from a production project
+- [x] Production lessons, feature intake, token management, and an owner-script template (v0.4)
+- [ ] Reference implementations of the core scripts (guard-check, log-event, gate, run-loop, drift-audit, dashboard), extracted from a production project
 - [ ] Ready-made adapters for Antigravity and Claude Code
 - [ ] An `install-hooks` script and CI templates (GitHub Actions)
 - [ ] A multi-project portfolio manager

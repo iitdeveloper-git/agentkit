@@ -43,6 +43,8 @@ ALLOWED_EVENT_FIELDS = (
     "files",
     "result",
     "tokens_estimate",
+    "tokens_status",
+    "cost_usd",
 )
 
 

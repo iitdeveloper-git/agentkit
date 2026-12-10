@@ -46,15 +46,41 @@ class TelemetryTests(unittest.TestCase):
             "files": ["a.py"],
             "result": "ok",
             "tokens_estimate": 10,
+            "tokens_status": "recorded",
+            "cost_usd": 0.0125,
             "raw_stdout_secret": "MUST_BE_DROPPED",
         }
 
     def test_redaction_and_metadata_allowlist(self) -> None:
         clean = to.sanitize_event(self._sample_event("e1", "2026-12-11T00:00:00Z"))
         self.assertNotIn("raw_stdout_secret", clean)
+        self.assertEqual(clean["tokens_status"], "recorded")
+        self.assertEqual(clean["cost_usd"], 0.0125)
         self.assertNotIn("secret_999999", clean["summary"])
         self.assertNotIn("sendrin_abc.xyz", clean["summary"])
         self.assertEqual(clean["summary"].count("[REDACTED]"), 2)
+
+    def test_runtime_model_fallback_and_tokens_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td).resolve()
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+            (repo / "README.md").write_text("x\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+            env = os.environ | {"AGENTKIT_DISABLE_BG": "1", "AGENT_RUNTIME": "antigravity", "AGENT_ROLE": "builder", "AGENT_TASK_ID": "T-M"}
+            env.pop("AGENT_MODEL", None)
+            subprocess.run(
+                [sys.executable, str(TEMPLATES / "log_event.py"), "--event-type", "token_usage", "--tokens-status", "unavailable", "--summary", "test"],
+                cwd=str(repo),
+                env=env,
+                check=True,
+            )
+            row = json.loads((repo / "logs" / "events.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+            self.assertEqual(row["model"], "gemini")
+            self.assertEqual(row["tokens_status"], "unavailable")
 
     def test_resolve_main_root_across_root_subdir_and_worktree(self) -> None:
         with tempfile.TemporaryDirectory() as td:

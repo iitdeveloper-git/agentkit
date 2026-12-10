@@ -113,6 +113,8 @@ def main() -> int:
     parser.add_argument("--files", nargs="*", default=[])
     parser.add_argument("--result", default="ok")
     parser.add_argument("--tokens-estimate", type=int, default=0)
+    parser.add_argument("--tokens-status", default="", choices=["", "recorded", "unavailable"])
+    parser.add_argument("--cost-usd", type=float, default=None)
     parser.add_argument("--discussion", default="")
     parser.add_argument("--outcome", default="")
     parser.add_argument("--from-hook", action="store_true")
@@ -181,6 +183,9 @@ def main() -> int:
     if args.agent == "unknown" and args.from_hook:
         args.agent = "orchestrator"
 
+    if not args.model and args.runtime:
+        args.model = {"claude": "claude-sonnet", "antigravity": "gemini", "codex": "gpt-codex"}.get(args.runtime, args.runtime)
+
     if session_id and args.agent not in {"", "unknown", "orchestrator"}:
         save_session_role(
             SESSION_ROLES_FILE,
@@ -217,6 +222,8 @@ def main() -> int:
         "files": args.files,
         "result": args.result,
         "tokens_estimate": args.tokens_estimate,
+        "tokens_status": args.tokens_status or None,
+        "cost_usd": args.cost_usd,
     }
     append_event(EVENTS_FILE, STATE_DB, event)
 

@@ -44,6 +44,8 @@ A category + area that appears **2 or more times** must become an **automatic ch
 
 ## 3. Gates that stop mistakes early
 - **Evidence gate:** a task can't enter review without attached evidence: test output, lint/type output, `git diff --stat`, and for any new check a **negative test** proving it fails when it should.
+- **Pre-review spec & edge-case checklist:** before calling `review-task`, the builder checks every acceptance criterion 1:1, verifies caller signatures across modified interfaces, and confirms edge-case/error-path tests exist (prevents low first-pass approval rates).
+- **Model attribution:** `run-task` and `review-task` always export `AGENT_MODEL` (never `"unknown"` or `"default"`).
 - **Bug fixes start with a failing regression test.**
 - **Diff limit:** about 300 changed lines per task (generated and lock files excluded). Bigger work gets split.
 - **Reviewer checklist:** the reviewer's prompt includes the project's **top 5 mistake categories** from the ledger, with concrete examples, and checks for them explicitly.

@@ -75,6 +75,9 @@ The **capability profile caps autonomy** (`capability-profiles.md` Step 4): Mini
 - `logs/dashboard.html`: one self-contained local page with a timeline (separating high-volume hook telemetry like `hook_posttooluse`/`session_stop`/`session_start` from agent actions by default, with a toggle), task queue counts, open `waiting-owner` tasks, owner overrides, guardrail blocks by agent, per-role/model scorecard, CI health per repo, per-task threads, decisions, activity and cost, and Sellable progress %.
 - Logging is triggered by hooks (it does not rely on agents remembering to log), logs are append-only, and secrets and personal data are redacted.
 
-## Identity
+## Identity & Team Governance
 - Agents commit with a distinct git identity (from `ecosystem.yaml`), set per worktree using `extensions.worktreeConfig true` and `git config --worktree` so it never leaks into the main repo's `.git/config`. The owner commits with the owner's own identity.
 - If agents share the owner's hosting token, the hosting service can't tell them apart. Record this as a decision; a bot account is required before Level B (see `lessons-from-production.md` §7).
+- **Multi-developer teams (`team.mode: team`):** distinguish **`owner`** (listed in `ecosystem.yaml -> team.owners`, allowed to approve High-risk tasks and enforcement changes) from **`developer`** (runs agents on their own laptop/worktree, submits PRs, and has an independent scorecard and autonomy track).
+- **Git-native task claiming:** before starting work on a task, claim it in Git (`Claimed by` in `tasks/<bucket>/TASK-*.md` and/or an active branch/PR) so multiple developers never run the same task concurrently. Remote dashboards only *display* claims; they never hold blocking locks.
+- **Telemetry contract (`telemetry-contract.md`):** `log-event` and `log-mistake` write redacted events to `logs/events.jsonl` and a local SQLite outbox (`.agentkit/state.db`), and optionally flush unsynced rows to `AGENTKIT_CONSOLE_URL` via a scoped `AGENTKIT_INGEST_TOKEN` (never a raw DB URI).

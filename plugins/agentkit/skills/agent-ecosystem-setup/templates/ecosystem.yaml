@@ -144,3 +144,21 @@ quality:                       # quality-control.md
   coaching_dir: docs/agent-ecosystem/coaching
   coaching_max_items: 15
   coaching_retire_after_weeks: 4
+
+telemetry:                     # telemetry-contract.md (v1.0)
+  schema_version: "1.0"
+  level: metadata              # metadata | standard
+  sqlite_outbox: .agentkit/state.db
+  session_roles_map: .agentkit/session-roles.json
+  console_url_env: AGENTKIT_CONSOLE_URL     # set outside git (~/.agentkit/env or CI secret)
+  ingest_token_env: AGENTKIT_INGEST_TOKEN   # scoped append-only token; never a raw DB URI
+  debounce_seconds: 60
+  retention_days: 14
+  sync_batch_size: 50
+  sync_timeout_seconds: 1.5
+  redact_before_push: true
+
+team:                          # governance.md (multi-developer / multi-laptop mode)
+  mode: solo                   # solo | team
+  owners: []                   # GitHub usernames / identities allowed to approve High-risk work
+  task_claim_in_git: true      # claimed_by in task file / PR branch; never lock via remote UI

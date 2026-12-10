@@ -60,7 +60,7 @@ You can start from `scripts/scaffold.sh` (it creates the folders and templates w
 Start only after the owner has merged the bootstrap PR and CI on the integration branch is green. If the baseline is red, the first tasks restore it, without skipping or weakening any check. Run the backlog at the current autonomy level (start at **Level C**). New owner requests come in through the feature intake (`references/feature-intake.md`): the PM researches and debates them, then returns a Feature Decision Brief with a BUILD / LATER / REJECT verdict that the owner can override. Keep costs within budget using `references/token-management.md`. Each batch produces a report with Debates, Waiting-for-owner and metrics sections. Update the Definition of Sellable progress, the lessons log and the decisions log. Stop at any stop condition. When the Definition of Sellable reaches 100%, present a "ready to sell" report. The production launch is always the owner's manual decision.
 
 ## Reference files
-- `references/questions.md`: the Phase 1 question bank (A–I)
+- `references/questions.md`: the Phase 1 question bank (A–L)
 - `references/roles.md`: the org chart, the agent roster (incl. cto), the task flow, the debate protocol and escalation path
 - `references/governance.md`: the 3 layers, guardrails, risk classes, autonomy levels, logging, stop conditions
 - `references/editor-adapters.md`: how to wire Antigravity, Claude Code and other editors
@@ -69,7 +69,9 @@ Start only after the owner has merged the bootstrap PR and CI on the integration
 - `references/quality-control.md`: the mistake ledger, mistake → automatic check, evidence gate, scorecard, circuit breakers, cto coaching notes, upstream learning
 - `references/feature-intake.md`: "I want X" → research → debate → verdict → delivery
 - `references/token-management.md`: model tiers, context hygiene, budgets, usage-limit pause/resume
-- `templates/`: ecosystem.yaml, task file, discussion thread, decision record, Definition of Sellable, role file, feature brief, owner-apply.sh, ADR, weekly tech review, coaching note
+- `references/telemetry-contract.md`: versioned telemetry schema (`1.0`), attribution & subagent lineage, local SQLite outbox (`.agentkit/state.db`), and optional HTTP ingest sync to AgentKit Console
+- `references/team-telemetry-policy.md`: multi-developer telemetry disclosure (metadata tracked, exclusions, retention, token rotation)
+- `templates/`: ecosystem.yaml, task file, discussion thread, decision record, Definition of Sellable, role file, feature brief, owner-apply.sh, ADR, weekly tech review, coaching note, plus tested stdlib reference scripts (`telemetry_outbox.py`, `log_event.py`, `build_dashboard.py`)
 - `scripts/scaffold.sh`: creates the skeleton safely (it never overwrites files)
 
 ## Communication

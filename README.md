@@ -61,20 +61,26 @@ Each phase stops and waits for your approval.
 
 ## Install
 
-The kit ships as an [Agent Skill](skills/agent-ecosystem-setup/SKILL.md): a folder with a `SKILL.md`, references, templates and a scaffold script.
-
-**Claude Code**
-```bash
-# project-level
-mkdir -p .claude/skills && cp -r path/to/agentkit/skills/agent-ecosystem-setup .claude/skills/
-# or user-level (all projects)
-mkdir -p ~/.claude/skills && cp -r path/to/agentkit/skills/agent-ecosystem-setup ~/.claude/skills/
+### Claude Code (plugin, recommended)
+One step (Claude Code 2.1.275 or later):
 ```
+/plugin install agentkit --marketplace iitdeveloper-git/agentkit
+```
+Or in two steps:
+```bash
+claude plugin marketplace add iitdeveloper-git/agentkit
+claude plugin install agentkit@iitdeveloper
+```
+The skill is then available as `/agentkit:agent-ecosystem-setup`. To update later, run `claude plugin marketplace update iitdeveloper`.
 
-**Antigravity / other editors with skill support**: copy `skills/agent-ecosystem-setup` into your editor's skills folder (check your editor's docs for the location).
+> The repo is currently private, so only people with access to it can install the plugin.
 
-**Any other AI tool**: point the agent at the skill directly:
-> Read `skills/agent-ecosystem-setup/SKILL.md` and its references, then set up the agent ecosystem in this repo.
+### Antigravity / other editors with skill support
+Copy `plugins/agentkit/skills/agent-ecosystem-setup` into your editor's skills folder (check your editor's docs for the location).
+
+### Any other AI tool
+Point the agent at the skill directly:
+> Read `plugins/agentkit/skills/agent-ecosystem-setup/SKILL.md` and its references, then set up the agent ecosystem in this repo.
 
 ## Quick start
 
@@ -91,11 +97,14 @@ bash path/to/agent-ecosystem-setup/scripts/scaffold.sh             # create
 ## Repository layout
 
 ```
-skills/agent-ecosystem-setup/
-  SKILL.md                    # the process + golden rules
-  references/                 # question bank, roles & debate, governance, editor adapters
-  templates/                  # ecosystem.yaml, task, discussion, decision, sellable, role
-  scripts/scaffold.sh         # safe skeleton generator
+.claude-plugin/marketplace.json          # marketplace "iitdeveloper"
+plugins/agentkit/
+  .claude-plugin/plugin.json             # plugin "agentkit"
+  skills/agent-ecosystem-setup/
+    SKILL.md                             # the process + golden rules
+    references/                          # question bank, roles & debate, governance, editor adapters
+    templates/                           # ecosystem.yaml, task, discussion, decision, sellable, role
+    scripts/scaffold.sh                  # safe skeleton generator
 ```
 
 ## Roadmap

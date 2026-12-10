@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## Unreleased (v1.1.0)
+- **Telemetry contract v1.0 (`references/telemetry-contract.md`, `references/team-telemetry-policy.md`):** versioned JSON schemas for events (with subagent lineage `parent_session_id` / `parent_agent`), mistakes, and task snapshots; local zero-dependency WAL SQLite outbox (`.agentkit/state.db`, gitignored in `scaffold.sh`); optional offline-safe HTTP ingest sink (`AGENTKIT_CONSOLE_URL` + scoped append-only `AGENTKIT_INGEST_TOKEN` outside Git, never a raw DB URI or server IP).
+- **Tested Python reference scripts (`templates/telemetry_outbox.py`, `templates/log_event.py`, `templates/build_dashboard.py`, `scripts/test_telemetry.py`):** stdlib-only reference implementation with unit tests covering WAL outbox, sync flags, pre-outbox redaction, worktree/subdir attribution fallback, offline behavior, local pruning, `--reconcile-jsonl`, and `O_EXCL` debouncing.
+- **Multi-developer / multi-laptop governance (`governance.md`, `questions.md`, `templates/ecosystem.yaml`, `templates/task.md`):** `owner` vs `developer` separation, git-native `Claimed by` task locking, per-developer scorecards, and client-side redaction before telemetry push.
 
 ## v0.5.3 — 2026-12-11
 Production fixes from Sendrin rollout (`lessons-from-production.md` §16–17):

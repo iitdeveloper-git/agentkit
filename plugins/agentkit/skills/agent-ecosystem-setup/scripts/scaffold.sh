@@ -39,8 +39,8 @@ if [[ ! -e docs/agent-ecosystem/lessons.md ]]; then
     printf '# Lessons log (append-only)\n\n' > docs/agent-ecosystem/lessons.md; echo "created file docs/agent-ecosystem/lessons.md"; }
 fi
 
-# git-ignore raw logs (append only if missing)
-for pat in "logs/events.jsonl" "logs/dashboard.html" "logs/.checkpoints/"; do
+# git-ignore raw logs and local telemetry outbox (append only if missing)
+for pat in "logs/events.jsonl" "logs/dashboard.html" "logs/.checkpoints/" ".agentkit/"; do
   if ! grep -qxF "$pat" .gitignore 2>/dev/null; then
     ((DRY)) && echo "would add to .gitignore: $pat" || { echo "$pat" >> .gitignore; echo "added to .gitignore: $pat"; }
   fi

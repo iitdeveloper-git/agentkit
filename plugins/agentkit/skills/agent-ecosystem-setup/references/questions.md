@@ -72,3 +72,8 @@ For each item, offer **build / skip / later** with a recommendation, and state w
 46. Security tooling: which scanners exist? (Local secret scanning is always installed.) Add a dependency audit / container scan (e.g. DeployKit `security-scan`)?
 47. Which of the go-to-market, legal and market-analysis roles do you want for this project (default: all for products; none for internal tools/libraries)?
 48. Notifications: should approvals, failures and digests also be sent to a channel (e.g. Telegram/Slack via DeployKit `notify`)? The owner configures the secrets.
+
+## L. Telemetry & Multi-Developer Team (optional)
+49. Is this solo (1 developer) or a multi-developer team (multiple laptops / remote runners)? If team, who are the `owners` allowed to approve High-risk work and enforcement changes?
+50. Do you want local-only telemetry (`.agentkit/state.db` SQLite + `logs/dashboard.html`) or also live remote aggregation to an **AgentKit Console** URL (`AGENTKIT_CONSOLE_URL`, configured outside Git with an append-only `AGENTKIT_INGEST_TOKEN`)?
+51. For multiple developers, confirm git-native task claiming (`Claimed by` in the task file / branch before starting `run-task`) so two laptops never duplicate the same task.

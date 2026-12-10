@@ -17,6 +17,8 @@ owner request
     metric; ask the owner at most 3 questions, in one batch, with defaults
   → market-analyst: do competitors have it? Is there demand evidence?
     (each claim cited or marked [assumption])
+  → cto: technical fit with the architecture/ADRs, build-vs-buy, long-term
+    cost (infra, maintenance, tokens), effect on tech debt
   → architect + security: approach options, effort (S/M/L), risk class,
     impact on shared services/contracts, pre-mortem
   → ui-ux / docs / sales-marketing: user-facing impact, the docs needed,

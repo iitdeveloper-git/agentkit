@@ -14,6 +14,11 @@
 |---|---|---|---|
 | | | | [assumption] or link |
 
+## Technical assessment (cto)
+- Fit with the architecture / ADRs: …
+- Build vs buy (or an existing library/service/toolkit): …
+- Long-term cost (infra, maintenance, tokens) and effect on tech debt: …
+
 ## Options (architect + security)
 | Option | Effort | Risk class | Impact on shared services / contracts |
 |---|---|---|---|

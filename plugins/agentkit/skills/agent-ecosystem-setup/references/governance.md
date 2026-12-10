@@ -67,6 +67,7 @@ The **capability profile caps autonomy** (`capability-profiles.md` Step 4): Mini
 - `docs/agent-ecosystem/decisions.md`: decision records (`templates/decision.md`).
 - `logs/events.jsonl`: one JSON object per line: `{ts, session_id, runtime, model, agent, repo, task_id, event_type, tool, summary, files, result, tokens_estimate}`. Event types include task_assigned, tool_call, file_changed, test_run, review_verdict, debate_round, guardrail_block, escalation, approval_requested, approved, rejected, deployed, rolled_back.
 - The guardrail log: every block is recorded with its reason. Blocks are never silent.
+- `docs/agent-ecosystem/adr/`: architecture decision records owned by the cto (`templates/adr.md`); `logs/tech-review/<date>.md`: the cto's weekly tech review (`templates/tech-review.md`).
 - `logs/digest/<date>.md`: a morning report. At the top: enforcement overrides and drift-audit flags. Then what shipped automatically, what is waiting for the owner (sorted by risk), feature decisions, debates, blocks, token usage versus budget, metrics, the autonomy level and the Definition of Sellable progress.
 - `logs/dashboard.html`: one self-contained local page with a timeline, per-task threads, decisions, blocks, per-agent activity and cost, and Sellable progress.
 - Logging is triggered by hooks (it does not rely on agents remembering to log), logs are append-only, and secrets and personal data are redacted.

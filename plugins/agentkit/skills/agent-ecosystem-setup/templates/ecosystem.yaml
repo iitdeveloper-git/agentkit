@@ -34,7 +34,7 @@ toolkits:                     # preferred reusable toolkits when the owner choos
   ci_ref: v1                  # pin to a release tag or, better, a full commit SHA
   notify: none                # none | deploykit-notify (telegram/slack/teams/discord/webhook; secrets set by owner)
 
-roles_enabled: [manager, product-manager, market-analyst, architect, builder, reviewer, tester, security, ui-ux-designer, docs-writer, sales-marketing, verifier]
+roles_enabled: [cto, manager, product-manager, market-analyst, architect, builder, reviewer, tester, security, ui-ux-designer, docs-writer, sales-marketing, verifier]
 
 hosting:
   provider: github            # github | gitlab | bitbucket | azure | self-hosted | none
@@ -105,6 +105,7 @@ models:                        # tiers per role; concrete model ids are config (
     tester: default
     builder_low: default
     builder_medium_high: strong
+    cto: strong                # runs weekly + on escalation only
     architect: strong
     reviewer: strong           # prefer a different vendor/runtime than the builder
     security: strong
@@ -126,3 +127,9 @@ logs:
   commit: [discussions, digest, decisions]
   ignore: [events, dashboard]
   raw_retention_days: 30
+
+cto:
+  review_cadence: weekly
+  tech_debt_budget_pct: 20     # share of each batch reserved for debt/reliability work
+  decides: [technical-debates, adrs, build-vs-buy]
+  escalates_to_owner: [product-direction, scope, cost, security-risk, high-risk]

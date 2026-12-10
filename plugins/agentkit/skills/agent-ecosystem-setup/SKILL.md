@@ -1,6 +1,6 @@
 ---
 name: agent-ecosystem-setup
-description: Set up a governed, editor-agnostic multi-agent development ecosystem (manager, PM, market analyst, architect, builders, reviewer, tester, security, UI/UX, docs, sales-marketing, deployer) in an existing repo, with guardrails, debate protocol, full logging and graduated autonomy, adapted to whatever the project actually has (CI, tests, hosting, deploy target) via capability profiles, to drive the project to a sellable state. Use when the user asks to set up an agent team, an agent ecosystem, or autonomous agents to finish or run their project.
+description: Set up a governed, editor-agnostic multi-agent development ecosystem (CTO, manager, PM, market analyst, architect, builders, reviewer, tester, security, UI/UX, docs, sales-marketing, deployer) in an existing repo, with guardrails, debate protocol, full logging and graduated autonomy, adapted to whatever the project actually has (CI, tests, hosting, deploy target) via capability profiles, to drive the project to a sellable state. Use when the user asks to set up an agent team, an agent ecosystem, or autonomous agents to finish or run their project.
 ---
 
 # Agent Ecosystem Setup
@@ -37,7 +37,8 @@ For every absent or partial capability, ask whether to **build it** (a setup tas
 ### Phase 2: Plan (docs only)
 Write `docs/agent-ecosystem/PLAN.md` and show a summary. It must include:
 - The **capability profile** (Minimal / Standard / Full), the capability table with the owner's build/skip/later decisions, the chosen verify target and toolkits, and the resulting autonomy cap
-- The agent roster, reusing existing skills: `references/roles.md`
+- The agent roster and org chart (owner → cto + product-manager → manager → team), reusing existing skills: `references/roles.md`
+- The cto's initial ADRs for the current architecture and stack, and the tech-debt budget
 - The task flow, the debate protocol and the pre-mortem: `references/roles.md`
 - Guardrails, risk classes, autonomy levels and logging: `references/governance.md`
 - A product & market brief, a feature triage table (show R, I, C, E per item; verdicts Build now / Later / Cut) and a GTM outline
@@ -59,14 +60,14 @@ Start only after the owner has merged the bootstrap PR and CI on the integration
 
 ## Reference files
 - `references/questions.md`: the Phase 1 question bank (A–I)
-- `references/roles.md`: the agent roster, the task flow, the debate protocol
+- `references/roles.md`: the org chart, the agent roster (incl. cto), the task flow, the debate protocol and escalation path
 - `references/governance.md`: the 3 layers, guardrails, risk classes, autonomy levels, logging, stop conditions
 - `references/editor-adapters.md`: how to wire Antigravity, Claude Code and other editors
 - `references/capability-profiles.md`: discover what the project has; build, skip or defer each capability; toolkits (DeployKit for GitHub CI); verify targets; autonomy caps (read this first)
 - `references/lessons-from-production.md`: real failure modes and the rules that prevent them (apply each one when its capability exists)
 - `references/feature-intake.md`: "I want X" → research → debate → verdict → delivery
 - `references/token-management.md`: model tiers, context hygiene, budgets, usage-limit pause/resume
-- `templates/`: ecosystem.yaml, task file, discussion thread, decision record, Definition of Sellable, role file, feature brief, owner-apply.sh
+- `templates/`: ecosystem.yaml, task file, discussion thread, decision record, Definition of Sellable, role file, feature brief, owner-apply.sh, ADR, weekly tech review
 - `scripts/scaffold.sh`: creates the skeleton safely (it never overwrites files)
 
 ## Communication

@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.5.1 — 2026-12-11
+- **New role: `cto`.** Owns technical direction: ADRs, build-vs-buy, a tech-debt budget (default 20% of each batch), technical feasibility and long-term cost in feature briefs, tie-breaks for engineering debates, a weekly tech review, and cross-repo consistency. It runs weekly and on escalation only (strong model tier). It can't override the owner, approve High-risk work, change enforcement paths or write feature code. For small projects its duties fold into `architect`.
+- Org chart (owner → cto + product-manager → manager → team); the escalation path now splits technical issues (to the cto) from product/scope/cost/security/High-risk issues (to the owner).
+- New templates: `adr.md` and `tech-review.md`. The feature brief gains a "Technical assessment (cto)" section. `ecosystem.yaml` gains a `cto` block and a model tier.
+
 ## v0.5.0 — 2026-12-11
 AgentKit now adapts to whatever the project has, instead of assuming a GitHub + CI + E2E + dev-environment setup.
 - **New** `references/capability-profiles.md`: discover capabilities (project type, hosting, CI, tests, tools, verify target, environments, data, runtimes, team); ask **build / skip / later** for each missing one; Minimal / Standard / Full profiles; hard autonomy caps (no covering tests → no auto-merge; no CI → no Level B; Minimal → Level A); generate only what applies; lessons apply when their capability exists.

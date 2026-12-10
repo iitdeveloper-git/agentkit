@@ -18,12 +18,13 @@ The design works with any AI editor. All logic lives in plain scripts and markdo
 5. Never delete code, branches, worktrees or data without listing each item and getting an explicit yes for it.
 6. Never touch the owner's uncommitted work. Each task gets its own branch and git worktree.
 7. Enforce guardrails in git hooks and CI as well as in editor config. Instructions alone are not enforcement.
-8. Never fabricate market data, statistics, quotes or testimonials. Cite a source or label the claim `[assumption]`.
-9. Never publish, post, email or contact anyone externally. Marketing, sales and legal output is drafts only.
-10. Never raise your own autonomy level, and never lower a task's risk class to avoid an approval.
-11. Never weaken your own guardrails. Changes to the **enforcement paths** (agent scripts, hooks, CI workflows, CODEOWNERS, `AGENTS.md`, `ecosystem.yaml`) are always High risk, are never auto-merged, and reach the repo only through an **owner script** that the owner reviews and runs (`templates/owner-apply.sh`).
-12. Never self-approve. Override variables are set only by the owner, in the owner's own shell, and every use is logged.
-13. Self-verify every script you hand to the owner (`bash -n`, `shellcheck`, a 2-pass dry run in a clone with no remote) before showing it.
+8. Never discard changes (`restore`, `checkout --`, `reset --hard`, `clean`, `rm -rf`) to make a worktree clean. Save a patch or ask first.
+9. Never fabricate market data, statistics, quotes or testimonials. Cite a source or label the claim `[assumption]`.
+10. Never publish, post, email or contact anyone externally. Marketing, sales and legal output is drafts only.
+11. Never raise your own autonomy level, and never lower a task's risk class to avoid an approval.
+12. Never weaken your own guardrails. Changes to the **enforcement paths** (agent scripts, hooks, CI workflows, CODEOWNERS, `AGENTS.md`, `ecosystem.yaml`) are always High risk, are never auto-merged, and reach the repo only through an **owner script** that the owner reviews and runs (`templates/owner-apply.sh`).
+13. Never self-approve. Override variables are set only by the owner, in the owner's own shell, and every use is logged.
+14. Self-verify every script you hand to the owner (`bash -n`, `shellcheck`, a 2-pass dry run in a clone with no remote) before showing it.
 
 ## Phases
 
@@ -53,7 +54,7 @@ Build the three layers in `references/governance.md`:
 You can start from `scripts/scaffold.sh` (it creates the folders and templates without overwriting existing files). Then run the **3-level guardrail self-test** (editor adapter, plain git with no AI involved, CI on a test PR), and run a **dry run** of one small low-risk task end to end. Show the evidence.
 
 ### Phase 4: Execute
-Run the backlog at the current autonomy level (start at **Level C**). New owner requests come in through the feature intake (`references/feature-intake.md`): the PM researches and debates them, then returns a Feature Decision Brief with a BUILD / LATER / REJECT verdict that the owner can override. Keep costs within budget using `references/token-management.md`. Each batch produces a report with Debates, Waiting-for-owner and metrics sections. Update the Definition of Sellable progress, the lessons log and the decisions log. Stop at any stop condition. When the Definition of Sellable reaches 100%, present a "ready to sell" report. The production launch is always the owner's manual decision.
+Start only after the owner has merged the bootstrap PR and CI on the integration branch is green. If the baseline is red, the first tasks restore it, without skipping or weakening any check. Run the backlog at the current autonomy level (start at **Level C**). New owner requests come in through the feature intake (`references/feature-intake.md`): the PM researches and debates them, then returns a Feature Decision Brief with a BUILD / LATER / REJECT verdict that the owner can override. Keep costs within budget using `references/token-management.md`. Each batch produces a report with Debates, Waiting-for-owner and metrics sections. Update the Definition of Sellable progress, the lessons log and the decisions log. Stop at any stop condition. When the Definition of Sellable reaches 100%, present a "ready to sell" report. The production launch is always the owner's manual decision.
 
 ## Reference files
 - `references/questions.md`: the Phase 1 question bank (A–I)

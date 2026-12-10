@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.4.1 — 2026-12-10
+More lessons from going live (`lessons-from-production.md` §11–15):
+- Phase 4 starts only after the owner merges the bootstrap PR and CI on the integration branch is green.
+- Pre-existing red CI (newly published CVEs, infra flakes) blocks every auto-merge: check the default-branch CI in Phase 0, make "restore a green baseline" the first tasks, add a nightly default-branch CI run, and never skip or weaken checks.
+- New golden rule: never discard changes (`restore`, `checkout --`, `reset --hard`, `clean`, `rm -rf`) to make a worktree clean.
+- Long-running commands: streaming reporters, timeouts, `tee` to logs, never pipe through `tail`.
+- CI attribution guards check only the PR's own commits; disabled dependency alerts are a blind spot; `npm audit fix` can bump framework versions (treat as Medium); re-run the gate after review changes.
+- Question 40 (default-branch CI state); Definition of Sellable Q-04 (nightly CI green for 7 days).
+
 ## v0.4.0 — 2026-12-10
 Lessons from the first production rollout, plus owner-facing workflows.
 - **New** `references/lessons-from-production.md`: enforcement self-protection, no self-approval, the Owner Script Standard, hardened push detection, a fallback for plans without branch protection (PR-only merges on completed green checks, deploy actor lock, drift audit), non-vacuous CI checks and pinned bootstrap exemptions, agent vs owner identity, dev/prod DB parity, stale integration branches, dependency alerts.

@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.0 — 2026-12-10
+- Cursor plugin manifest + Cursor marketplace file.
+- Google Antigravity plugin manifest.
+- One shared skill source for all three editors; `scripts/check-manifests.sh` keeps names and versions in sync.
+- README: install steps for Cursor and Antigravity.
+
 ## v0.2.0 — 2026-12-10
 - Packaged as a Claude Code plugin (`agentkit`) in the `iitdeveloper` marketplace. Skill moved to `plugins/agentkit/skills/agent-ecosystem-setup/`.
 - README: plugin install instructions.

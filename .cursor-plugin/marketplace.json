@@ -1,0 +1,17 @@
+{
+  "name": "iitdeveloper",
+  "owner": {
+    "name": "IITDeveloper",
+    "url": "https://iitdeveloper.com"
+  },
+  "metadata": {
+    "description": "Plugins and agent tooling by IITDeveloper"
+  },
+  "plugins": [
+    {
+      "name": "agentkit",
+      "source": "./plugins/agentkit",
+      "description": "Set up a governed, editor-agnostic multi-agent dev team in any repo."
+    }
+  ]
+}

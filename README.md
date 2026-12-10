@@ -2,6 +2,8 @@
 
 **Turn any repo into a project run by a governed AI agent team.**
 
+Installable as a plugin in **Claude Code**, **Cursor** and **Google Antigravity**, from one shared skill source.
+
 AgentKit sets up a multi-agent development team in an existing repository. The agents decide which features are worth building, build them, challenge each other's work, test it, deploy it to **dev**, and draft the go-to-market material, while you keep the final say on everything that matters.
 
 AgentKit is editor-agnostic. It works with Google Antigravity, Claude Code, Codex, Cursor, or whatever tool you use next.
@@ -75,8 +77,29 @@ The skill is then available as `/agentkit:agent-ecosystem-setup`. To update late
 
 > The repo is currently private, so only people with access to it can install the plugin.
 
-### Antigravity / other editors with skill support
-Copy `plugins/agentkit/skills/agent-ecosystem-setup` into your editor's skills folder (check your editor's docs for the location).
+### Cursor
+AgentKit ships a Cursor plugin manifest (`.cursor-plugin/plugin.json`) and a marketplace file (`.cursor-plugin/marketplace.json`).
+
+- **From the repo (local plugin):**
+  ```bash
+  git clone https://github.com/iitdeveloper-git/agentkit
+  mkdir -p ~/.cursor/plugins/local
+  cp -r agentkit/plugins/agentkit ~/.cursor/plugins/local/agentkit
+  ```
+  Restart Cursor. The `agent-ecosystem-setup` skill then shows up in the agent.
+- **Team marketplace:** a Cursor team admin can add this repo to the team marketplace (Dashboard → Plugins).
+
+### Google Antigravity
+AgentKit ships an Antigravity manifest (`.antigravity-plugin/plugin.json`).
+
+```bash
+git clone https://github.com/iitdeveloper-git/agentkit
+agy plugin validate ./agentkit/plugins/agentkit
+agy plugin install ./agentkit/plugins/agentkit
+```
+Or copy `plugins/agentkit` into `.agents/plugins/` (one workspace) or `~/.gemini/config/plugins/` (all workspaces).
+
+> Antigravity and Cursor support is **beta**. The manifests follow each editor's published format, but please report any install issue.
 
 ### Any other AI tool
 Point the agent at the skill directly:
@@ -97,9 +120,13 @@ bash path/to/agent-ecosystem-setup/scripts/scaffold.sh             # create
 ## Repository layout
 
 ```
-.claude-plugin/marketplace.json          # marketplace "iitdeveloper"
+.claude-plugin/marketplace.json          # Claude Code marketplace "iitdeveloper"
+.cursor-plugin/marketplace.json          # Cursor marketplace "iitdeveloper"
+scripts/check-manifests.sh               # keeps all manifests on the same name/version
 plugins/agentkit/
-  .claude-plugin/plugin.json             # plugin "agentkit"
+  .claude-plugin/plugin.json             # Claude Code manifest
+  .cursor-plugin/plugin.json             # Cursor manifest
+  .antigravity-plugin/plugin.json        # Antigravity manifest
   skills/agent-ecosystem-setup/
     SKILL.md                             # the process + golden rules
     references/                          # question bank, roles & debate, governance, editor adapters
@@ -112,6 +139,9 @@ plugins/agentkit/
 - [ ] Ready-made adapters for Antigravity and Claude Code
 - [ ] An `install-hooks` script and CI templates (GitHub Actions)
 - [ ] A multi-project portfolio manager
+
+## Releasing
+Bump `version` in all three plugin manifests, run `bash scripts/check-manifests.sh` and `claude plugin validate .`, and update `CHANGELOG.md`.
 
 ## License
 Apache License 2.0. See [LICENSE](LICENSE).

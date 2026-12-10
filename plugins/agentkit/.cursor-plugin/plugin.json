@@ -1,0 +1,28 @@
+{
+  "name": "agentkit",
+  "displayName": "IITDeveloper AgentKit",
+  "version": "0.3.0",
+  "description": "Set up a governed, editor-agnostic multi-agent dev team (PM, architect, builders, reviewer, tester, security, docs, marketing) in any repo: guardrails, debate protocol, audit logs, graduated autonomy, dev deploy.",
+  "author": {
+    "name": "IITDeveloper",
+    "url": "https://iitdeveloper.com"
+  },
+  "homepage": "https://github.com/iitdeveloper-git/agentkit",
+  "repository": "https://github.com/iitdeveloper-git/agentkit",
+  "license": "Apache-2.0",
+  "keywords": [
+    "agents",
+    "multi-agent",
+    "governance",
+    "guardrails",
+    "devops",
+    "autonomy"
+  ],
+  "category": "developer-tools",
+  "tags": [
+    "agents",
+    "workflow",
+    "governance"
+  ],
+  "skills": "./skills/"
+}

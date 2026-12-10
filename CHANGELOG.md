@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased (v1.2.0)
+- **Outcome tracking fields (`templates/task.md`, `references/roles.md`):** add `Outcome owner`, `Expected outcome` (defined before work starts by `product-manager` for product tasks or `cto` for technical tasks, locked once claimed), and `Outcome result` (`pending | met | partial | not_met | pending_measurement | unknown`), with matching `product-manager`, `cto`, and `builder` duties.
+
 ## Unreleased (v1.1.1)
 - **Expanded telemetry test suite (`scripts/test_telemetry.py`):** added tests for WAL lock fallback (`OperationalError`), 4-thread concurrent WAL writes + reconciliation, `git-common-dir` subprocess fallback, `synced` `0 -> 1` transitions & `synced_at` timestamps, unsafe HTTP URL refusal, 4-thread atomic `session-roles.json` writes, stale `O_EXCL` lock breaking, and `<= 1/min` dashboard debounce.
 

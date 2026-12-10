@@ -72,9 +72,9 @@ The **capability profile caps autonomy** (`capability-profiles.md` Step 4): Mini
 - The guardrail log: every block is recorded with its reason. Blocks are never silent.
 - `docs/agent-ecosystem/adr/`: architecture decision records owned by the cto (`templates/adr.md`); `logs/tech-review/<date>.md`: the cto's weekly tech review (`templates/tech-review.md`).
 - `logs/digest/<date>.md`: a morning report. At the top: enforcement overrides and drift-audit flags. Then what shipped automatically, what is waiting for the owner (sorted by risk), feature decisions, debates, blocks, token usage versus budget, metrics, the autonomy level and the Definition of Sellable progress.
-- `logs/dashboard.html`: one self-contained local page with a timeline, per-task threads, decisions, blocks, per-agent activity and cost, and Sellable progress.
+- `logs/dashboard.html`: one self-contained local page with a timeline (separating high-volume hook telemetry like `hook_posttooluse`/`session_stop`/`session_start` from agent actions by default, with a toggle), task queue counts, open `waiting-owner` tasks, owner overrides, guardrail blocks by agent, per-role/model scorecard, CI health per repo, per-task threads, decisions, activity and cost, and Sellable progress %.
 - Logging is triggered by hooks (it does not rely on agents remembering to log), logs are append-only, and secrets and personal data are redacted.
 
 ## Identity
-- Agents commit with a distinct git identity (from `ecosystem.yaml`), set per worktree. The owner commits with the owner's own identity.
+- Agents commit with a distinct git identity (from `ecosystem.yaml`), set per worktree using `extensions.worktreeConfig true` and `git config --worktree` so it never leaks into the main repo's `.git/config`. The owner commits with the owner's own identity.
 - If agents share the owner's hosting token, the hosting service can't tell them apart. Record this as a decision; a bot account is required before Level B (see `lessons-from-production.md` §7).

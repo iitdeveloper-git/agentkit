@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agentkit",
   "displayName": "IITDeveloper AgentKit",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "description": "Set up a governed multi-agent dev team (CTO, PM, architect, builders, reviewer, tester, security, docs, marketing) in any repo, adapted to what the project has (CI, tests, hosting, verify target): guardrails, debate protocol, audit logs, graduated autonomy.",
   "suggestedPrompts": [
     "Set up a governed agent team for this repo, starting with Phase 0",

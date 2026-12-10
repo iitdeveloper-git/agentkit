@@ -1,0 +1,59 @@
+# ecosystem.yaml — ALL project-specific settings live here.
+# Scripts in scripts/agents/ read this file; nothing else hardcodes project names/paths/commands.
+project:
+  name: my-project            # used in logs/reports only
+  default_branch: main
+  integration_branch: dev     # agents merge here, never into main
+
+repos:                        # this repo + related repos agents may touch
+  - name: my-project
+    path: .
+    protected_branches: [main]
+  # - name: iam
+  #   path: ../iam
+  #   protected_branches: [main]
+  #   do_not_touch: ["uncommitted work on feat/some-branch"]
+  #   generic_shared_service: true   # must stay multi-product, versioned contracts
+
+commands:                     # what the gate / deploy scripts run
+  test: "pytest -q"
+  lint: "ruff check ."
+  typecheck: "mypy ."
+  build: ""
+  deploy_dev: "docker compose -f deploy/compose.local.yaml up -d --build"
+  smoke_dev: "curl -fsS http://localhost:5001/health"
+  rollback_dev: "scripts/agents/rollback-dev"
+
+guardrails:
+  protected_paths: [".env", ".env.*", "**/secrets/**", "**/*.pem", "**/*.key"]
+  blocked_commands:
+    - "git push * main"
+    - "git push --force*"
+    - "gh workflow run deploy-prod*"
+    - "gh workflow run deploy-uat*"
+  blocked_workflows: ["deploy-prod.yml", "deploy-uat.yml"]
+
+autonomy:
+  level: C                    # C -> B needs owner approval; A = everything manual
+  max_parallel_builders: 3
+  promotion: {min_tasks: 20, max_rejection_rate: 0.15, stable_test_runs: 5}
+  downgrade: {rejection_rate_over_last_10: 0.25, failed_smoke_in_a_row: 2}
+  max_retries_per_task: 3
+
+budget:
+  daily_usd_soft_cap: 10
+  max_run_hours_per_night: 3
+
+review:
+  builder_runtime: antigravity   # antigravity | claude | codex | cursor | ...
+  reviewer_runtime: claude       # prefer a different model than builder
+  adversarial: true
+
+notifications:
+  method: desktop              # report-only | desktop | custom-script
+  custom_script: ""
+
+logs:
+  commit: [discussions, digest, decisions]
+  ignore: [events, dashboard]
+  raw_retention_days: 30

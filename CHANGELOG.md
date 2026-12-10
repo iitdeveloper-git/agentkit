@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased
+- README redesign: a new branded banner (`.github/assets/banner.svg` + PNG), badges, a feature grid, a comparison table, Mermaid diagrams (phases, task flow, org chart, learning loop), a verify-target matrix, collapsible install sections, and the IITDeveloper toolkit family (DeployKit).
+
 ## v0.5.2 — 2026-12-11
 **Agents learn from their mistakes** (`references/quality-control.md`):
 - **Mistake ledger** (`logs/mistakes.jsonl`) with categories (untested output, wrong contract, unsafe shortcut, vacuous check, process violation, scope creep, security, regression). Every caught mistake is logged by whoever catches it.

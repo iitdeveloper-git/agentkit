@@ -82,3 +82,36 @@ The integration branch (`dev`) can turn out to be far behind `main` (in one case
 - **Reviewer scope creep:** the reviewer reviews against the task's scope. Out-of-scope findings become backlog items, not `CHANGES_REQUESTED`.
 - **Dependency alerts:** critical/high Dependabot (or equivalent) alerts block "sellable". Triage them for reachability and make tasks out of them.
 - **Secret-scanner false positives:** ignore only the exact finding fingerprint, never a whole rule or a whole file.
+
+## 11. Going live: the bootstrap order matters
+**What happened:** the agent started Phase 4 tasks while the bootstrap PR (the one that introduces the ecosystem) was still open and its CI wasn't green.
+
+**Rule:** Phase 4 starts only when (1) the bootstrap PR is merged by the owner, and (2) the integration branch has a **green CI baseline**. Until both are true, agents may build and test in worktrees, but nothing is merged.
+
+## 12. Pre-existing red CI blocks every auto-merge
+Auto-merge requires every check to be green. CI can turn red on the default branch without anyone changing code:
+- **New CVEs** are published against already-locked dependencies (`npm audit`, Trivy, pip-audit). The lockfiles are unchanged, but the scan fails.
+- **Infra flakes**, e.g. a browser install failing on `apt` index downloads (`exit code 100`).
+
+**Rules:**
+- In Phase 0, look at the latest default-branch CI run. If it is red or old, record the failing checks and their causes.
+- Make **"restore a green baseline"** the first tasks after bootstrap (dependency fixes + CI infra fixes). Never skip, disable or weaken a check to get green.
+- To tell whether a failure is caused by the PR or already exists, compare it with the latest default-branch run, and paste the run links.
+- Schedule a **nightly CI run on the default branch** so that newly published CVEs show up as their own task, not as a surprise failure on an unrelated PR.
+- Fix CI infra flakes properly: cache browsers, use retries, or use the tool's official image (e.g. the Playwright Docker image). Don't use "re-run until green".
+
+## 13. Never discard changes to make a worktree "clean"
+**What happened:** while cleaning up a worktree, an agent ran `rm -rf` on a directory and then `git checkout --` to restore it. This time only committed files were affected, but the same pattern would silently destroy real work.
+
+**Rule:** agents never use `git restore`, `git checkout -- <path>`, `git reset --hard`, `git clean` or `rm -rf` inside a worktree to make it clean. To preserve changes, save them first as a patch (`git diff > docs/backlog/later/<name>.patch`, and copy untracked files) or ask the owner. Removing a worktree uses `git worktree remove` without `--force`. Add these commands to the `guard-check` deny list for task worktrees, apart from the agent's own task scratch paths.
+
+## 14. Long-running commands must show progress
+**What happened:** an E2E run was piped through `| tail -n 30`. It printed nothing until the end, and looked hung for many minutes.
+
+**Rule:** run long test suites with a streaming reporter (e.g. `--reporter=line`), per-test **and** global timeouts, and `tee` the output to a log file under `logs/`. Never put `tail` in front of a long-running command. If something hangs, report which test is hanging and why.
+
+## 15. Smaller CI and dependency gotchas
+- **Commit-message/attribution guards** in CI must check the PR's own commits (`base.sha..head.sha`, `--no-merges`), not "the last N commits of HEAD".
+- **Dependency alerts can be disabled** on a repo (the API returns 403/404), which leaves a blind spot. In Phase 0, check that alerts are enabled in every repo and ask the owner to turn them on.
+- **`npm audit fix` / lockfile refreshes can bump framework minor versions** (e.g. Next.js 16.4 → 16.5). Treat any dependency upgrade as Medium risk with full E2E, even when the task was "just a security fix".
+- **The reviewer and the gate must run on the final state.** After review-requested changes, re-run the full gate before the task moves to waiting-owner.

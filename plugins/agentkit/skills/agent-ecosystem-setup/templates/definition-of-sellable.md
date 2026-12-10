@@ -27,6 +27,7 @@ Progress: 0 / N (0%) — updated by manager after each batch.
 
 ## Quality
 - [ ] Q-01 Full gate green (tests, lint, types, builds); coverage floor met
+- [ ] Q-04 Default-branch CI green on a nightly schedule for 7 consecutive days (no skipped or disabled checks)
 - [ ] Q-02 No dead buttons / silent errors in UI; E2E green
 - [ ] Q-03 0 open P0/P1 bugs
 

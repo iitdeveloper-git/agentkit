@@ -35,7 +35,7 @@ The **enforcement paths** are `scripts/agents/`, `.git/hooks/`, editor hook/sett
 - Reading/printing env files, keys or credentials
 - Running prod/UAT deploy commands or workflow triggers (CLI, `workflow_dispatch`, tags)
 - Deleting branches, worktrees, data or migrations without an owner-approved item list
-- Touching the owner's uncommitted work
+- Touching the owner's uncommitted work, or discarding any changes to make a worktree clean (`git restore`/`checkout --`/`reset --hard`/`clean`, `rm -rf` in worktrees). Save a patch or ask first (`lessons-from-production.md` §13)
 - Destructive DB commands against non-dev databases
 
 **Self-test** (Phase 3): deliberately attempt each blocked action safely at 3 levels: (1) each editor adapter, (2) plain `git` with no AI involved, (3) CI on a test PR. Also show that allowed actions work (for example, writing inside a task worktree). "Skipped" counts as failed.
@@ -48,6 +48,7 @@ The **enforcement paths** are `scripts/agents/`, `.git/hooks/`, editor hook/sett
 When unsure, choose the higher class.
 
 ## Autonomy levels
+- **Start condition:** Phase 4 (and any merge) begins only after the owner has merged the bootstrap PR and the integration branch has a green CI baseline (`lessons-from-production.md` §11–12).
 - **Level C (the start)**: Low-risk tasks auto-merge to dev (via a PR, only when every check is completed and green) and auto-deploy to dev after passing the full gate. Medium and High risk tasks wait for the owner.
 - **Level B**: Low is automatic; Medium gets one batch approval per day; night runs are allowed; High waits for the owner per item.
 - **Level A (fallback)**: everything waits.

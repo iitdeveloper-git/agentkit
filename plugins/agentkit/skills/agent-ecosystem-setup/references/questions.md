@@ -60,3 +60,4 @@ Ask all of these in one numbered batch, grouped by letter. Give a suggested defa
 37. Are there open dependency/security alerts (e.g. Dependabot) in these repos? (Critical/high alerts become tasks and block "sellable".)
 38. Does dev run the same database engine as production? If not, add a task to switch it early.
 39. What are the exact deploy workflow file names in each repo?
+40. What is the state of the latest default-branch CI run? Which checks fail and why (new CVEs, infra flakes, real bugs)? Is there a nightly scheduled run?

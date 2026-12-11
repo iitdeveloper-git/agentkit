@@ -1,7 +1,7 @@
 {
   "name": "agentkit",
   "displayName": "IITDeveloper AgentKit",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Set up a governed multi-agent dev team (CTO, PM, architect, builders, reviewer, tester, security, docs, marketing) in any repo, adapted to what the project has (CI, tests, hosting, verify target): guardrails, debate protocol, audit logs, graduated autonomy.",
   "author": {
     "name": "IITDeveloper",

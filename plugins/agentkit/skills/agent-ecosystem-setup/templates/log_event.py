@@ -161,6 +161,10 @@ def main() -> int:
                 hook_event = hook_event or "hook_raw"
                 summary = summary or redact(raw)[:160]
 
+    # A placeholder model must not block (or overwrite) the one recorded for this session.
+    if args.model.strip().lower() in {"unknown", "default"}:
+        args.model = ""
+
     roles_map = load_session_roles(SESSION_ROLES_FILE)
     if session_id and session_id in roles_map and isinstance(roles_map[session_id], dict):
         mapped = roles_map[session_id]

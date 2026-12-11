@@ -11,6 +11,7 @@ When `team.mode: team` is configured in `ecosystem.yaml` (and developers configu
 - `.env` files, API keys, passwords, private keys, JWTs, or database URIs.
 - Full source file contents, terminal stdout/stderr logs, or personal browsing/non-repo activity.
 - Client-side redaction (`telemetry_outbox.redact`) runs **before** writing to `.agentkit/state.db` or `logs/events.jsonl` and **before** any HTTPS push.
+- Built-in redaction patterns are generic. A project can add its own through the `AGENTKIT_EXTRA_SECRET_PATTERNS` environment variable: Python regexes separated by `;;`. An invalid regex is skipped without a warning, so test each pattern before relying on it.
 
 ## 3. Retention & pruning
 - **Local outbox (`.agentkit/state.db`):**

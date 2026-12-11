@@ -1,6 +1,7 @@
 # Changelog
 
-## Unreleased (v1.2.1)
+## v1.2.1 — 2026-12-11
+- **Hardening (`templates/telemetry_outbox.py`, `templates/ecosystem.yaml`, `references/questions.md`, CI):** Console registration is now opt-in (default No) and local paths stay out of Git; secret patterns require longer tokens to avoid false positives, with project extras through `AGENTKIT_EXTRA_SECRET_PATTERNS`; invalid `cost_usd` values are stored as null; missing token and cost values are backfilled on reconcile; the SQLite migration tolerates a duplicate column; CI runs with read-only permissions.
 - **Telemetry SQLite persistence & attribution (`templates/telemetry_outbox.py`, `templates/log_event.py`, `scripts/test_telemetry.py`):** add `tokens_status` and `cost_usd` columns (plus safe `ALTER TABLE` migration for existing `.agentkit/state.db`), forward them in `insert_event_row`, `reconcile_jsonl`, and `flush_outbox`, normalize `"unknown"` / `"default"` `AGENT_MODEL` via runtime fallback, and replace project-specific secret regexes with generic patterns.
 - **Pre-review gate & Phase 0 Console registration (`references/quality-control.md`, `references/questions.md`, `templates/ecosystem.yaml`):** add pre-review spec/edge-case checklist, `AGENT_MODEL` requirement, Phase 0 Q51 (`Connect to AgentKit Console?`), and `display_name`/`product`/`console` fields in `templates/ecosystem.yaml`.
 

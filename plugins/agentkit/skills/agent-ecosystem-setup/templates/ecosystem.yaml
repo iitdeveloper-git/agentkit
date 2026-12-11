@@ -7,8 +7,7 @@ project:
   default_branch: main
   integration_branch: dev     # agents merge here (via PR only), never into main
   console:
-    connected: true           # Phase 0 Q51: register in ~/.agentkit/registry.json
-    registry: ~/.agentkit/registry.json
+    connected: false          # Phase 0 Q51: opt-in; local path lives only in ~/.agentkit/registry.json
 
 owner:                        # only this identity may change enforcement paths
   github_user: your-github-login

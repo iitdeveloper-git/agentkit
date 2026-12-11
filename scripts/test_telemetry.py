@@ -7,6 +7,7 @@ import concurrent.futures
 import http.server
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -193,6 +194,27 @@ class TelemetryTests(unittest.TestCase):
             self.assertIsNone(by_id["legacy-unsynced"]["cost_usd"])
             self.assertEqual(by_id[rec_row["event_id"]]["tokens_status"], "recorded")
             self.assertAlmostEqual(by_id[rec_row["event_id"]]["cost_usd"], 0.042)
+
+    def test_placeholder_model_keeps_session_model(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td).resolve()
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            base = {k: v for k, v in os.environ.items() if not k.startswith(("AGENT_", "AGENTKIT_"))}
+            base |= {"AGENTKIT_DISABLE_BG": "1", "AGENT_RUNTIME": "claude", "AGENT_SESSION_ID": "s1"}
+            for model in ("claude-opus-5-5", "unknown", "DEFAULT", ""):
+                subprocess.run(
+                    [sys.executable, str(TEMPLATES / "log_event.py"), "--agent", "builder", "--task-id", "T-1", "--event-type", "gate", "--summary", "s"],
+                    cwd=str(repo), env=base | {"AGENT_MODEL": model}, check=True,
+                )
+                last = json.loads((repo / "logs" / "events.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+                self.assertEqual(last["model"], "claude-opus-5-5", f"AGENT_MODEL={model!r}")
+
+    def test_keyword_redaction_does_not_depend_on_pattern_order(self) -> None:
+        local = re.compile(r"local_[a-z]{6,}")
+        jwt = ".".join(["eyJ" + "a" * 12, "b" * 12, "c" * 12])
+        with mock.patch.object(to, "SECRET_PATTERNS", [local, *to.SECRET_PATTERNS]):
+            self.assertEqual(to.redact(f"jwt {jwt}"), "jwt [REDACTED]")
+            self.assertEqual(to.redact("password=hunter22"), "password=[REDACTED]")
 
     def test_resolve_main_root_across_root_subdir_and_worktree(self) -> None:
         with tempfile.TemporaryDirectory() as td:

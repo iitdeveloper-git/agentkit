@@ -104,8 +104,8 @@ def is_telemetry_type(event_type: str) -> bool:
 
 def redact(text: str) -> str:
     out = text
-    for i, pat in enumerate(SECRET_PATTERNS):
-        if i == 2:
+    for pat in SECRET_PATTERNS:
+        if pat.groups == 2:  # keyword pattern: keep the field name
             out = pat.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", out)
         else:
             out = pat.sub("[REDACTED]", out)

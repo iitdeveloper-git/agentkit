@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.2.2 — 2026-12-11
+- **Model attribution (`templates/log_event.py`):** an `unknown` / `default` `AGENT_MODEL` no longer overrides or overwrites the model already recorded for the session.
+- **Redaction (`templates/telemetry_outbox.py`):** the keyword pattern is selected by group count, so adding a project pattern to `SECRET_PATTERNS` can't crash the logger on a JWT.
+
 ## v1.2.1 — 2026-12-11
 - **Hardening (`templates/telemetry_outbox.py`, `templates/ecosystem.yaml`, `references/questions.md`, CI):** Console registration is now opt-in (default No) and local paths stay out of Git; secret patterns require longer tokens to avoid false positives, with project extras through `AGENTKIT_EXTRA_SECRET_PATTERNS`; invalid `cost_usd` values are stored as null; missing token and cost values are backfilled on reconcile; the SQLite migration tolerates a duplicate column; CI runs with read-only permissions.
 - **Telemetry SQLite persistence & attribution (`templates/telemetry_outbox.py`, `templates/log_event.py`, `scripts/test_telemetry.py`):** add `tokens_status` and `cost_usd` columns (plus safe `ALTER TABLE` migration for existing `.agentkit/state.db`), forward them in `insert_event_row`, `reconcile_jsonl`, and `flush_outbox`, normalize `"unknown"` / `"default"` `AGENT_MODEL` via runtime fallback, and replace project-specific secret regexes with generic patterns.

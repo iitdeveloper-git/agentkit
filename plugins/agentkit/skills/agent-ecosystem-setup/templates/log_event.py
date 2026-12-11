@@ -183,8 +183,13 @@ def main() -> int:
     if args.agent == "unknown" and args.from_hook:
         args.agent = "orchestrator"
 
-    if not args.model and args.runtime:
-        args.model = {"claude": "claude-sonnet", "antigravity": "gemini", "codex": "gpt-codex"}.get(args.runtime, args.runtime)
+    model_norm = args.model.strip().lower()
+    if model_norm in {"", "unknown", "default"}:
+        rt_norm = args.runtime.strip().lower()
+        if rt_norm and rt_norm not in {"unknown", "default"}:
+            args.model = {"claude": "claude-sonnet", "antigravity": "gemini", "codex": "gpt-codex"}.get(rt_norm, args.runtime.strip())
+        else:
+            args.model = ""
 
     if session_id and args.agent not in {"", "unknown", "orchestrator"}:
         save_session_role(

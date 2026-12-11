@@ -2,8 +2,12 @@
 # Scripts in scripts/agents/ read this file; nothing else hardcodes project names/paths/commands.
 project:
   name: my-project            # used in logs/reports only
+  display_name: My Project    # human-readable name for AgentKit Console
+  product: My Product         # product/app grouping in AgentKit Console
   default_branch: main
   integration_branch: dev     # agents merge here (via PR only), never into main
+  console:
+    connected: false          # Phase 0 Q51: opt-in; local path lives only in ~/.agentkit/registry.json
 
 owner:                        # only this identity may change enforcement paths
   github_user: your-github-login

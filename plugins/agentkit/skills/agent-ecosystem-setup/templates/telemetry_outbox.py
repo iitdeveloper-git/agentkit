@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import re
 import socket
@@ -18,10 +19,27 @@ from pathlib import Path
 from typing import Any
 
 SECRET_PATTERNS = [
-    re.compile(r"sendrin_[A-Za-z0-9_-]+\.[A-Za-z0-9_.-]+"),
+    re.compile(r"\b(?:sk|pk|ak|tok|key)_[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]{6,}"),
     re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
     re.compile(r"(?i)(api_key|secret|password|token|pepper|fernet)([\"'\s:=]+)[^\s\"']{6,}"),
 ]
+
+
+def _extra_secret_patterns() -> list[re.Pattern[str]]:
+    raw = os.environ.get("AGENTKIT_EXTRA_SECRET_PATTERNS", "").strip()
+    if not raw:
+        return []
+    out: list[re.Pattern[str]] = []
+    for item in raw.split(";;"):
+        pat = item.strip()
+        if pat:
+            try:
+                out.append(re.compile(pat))
+            except re.error:
+                continue
+    return out
+
+
 TELEMETRY_TYPES = {"hook_pretooluse", "hook_posttooluse", "session_start", "session_stop", "subagent_stop"}
 SAFE_TASK_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 ALLOWED_EVENT_FIELDS = (
@@ -91,6 +109,8 @@ def redact(text: str) -> str:
             out = pat.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", out)
         else:
             out = pat.sub("[REDACTED]", out)
+    for pat in _extra_secret_patterns():
+        out = pat.sub("[REDACTED]", out)
     return out
 
 
@@ -99,7 +119,12 @@ def sanitize_event(raw_event: dict[str, Any]) -> dict[str, Any]:
     clean: dict[str, Any] = {}
     for k in ALLOWED_EVENT_FIELDS:
         v = raw_event.get(k)
-        if isinstance(v, str):
+        if k == "cost_usd":
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) and float(v) >= 0.0:
+                clean[k] = float(v)
+            else:
+                clean[k] = None
+        elif isinstance(v, str):
             clean[k] = redact(v)
         elif isinstance(v, list):
             clean[k] = [redact(str(x)) for x in v[:20]]
@@ -192,11 +217,21 @@ def init_db(conn: sqlite3.Connection) -> None:
             files_json TEXT,
             result TEXT,
             tokens_estimate INTEGER DEFAULT 0,
+            tokens_status TEXT,
+            cost_usd REAL,
             synced INTEGER NOT NULL DEFAULT 0,
             synced_at TEXT
         )
         """
     )
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(events)").fetchall()}
+    for col, col_type in (("tokens_status", "TEXT"), ("cost_usd", "REAL")):
+        if col not in cols:
+            try:
+                conn.execute(f"ALTER TABLE events ADD COLUMN {col} {col_type}")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column name" not in str(exc).lower():
+                    raise
 
 
 def insert_event_row(conn: sqlite3.Connection, clean: dict[str, Any]) -> None:
@@ -205,8 +240,8 @@ def insert_event_row(conn: sqlite3.Connection, clean: dict[str, Any]) -> None:
         INSERT OR IGNORE INTO events (
             event_id, schema_version, ts, repo, machine_id, session_id, parent_session_id,
             runtime, model, agent, parent_agent, task_id, event_type, tool, summary,
-            files_json, result, tokens_estimate, synced
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            files_json, result, tokens_estimate, tokens_status, cost_usd, synced
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
         """,
         (
             clean["event_id"],
@@ -227,6 +262,8 @@ def insert_event_row(conn: sqlite3.Connection, clean: dict[str, Any]) -> None:
             json.dumps(clean["files"]),
             clean["result"],
             int(clean.get("tokens_estimate") or 0),
+            clean.get("tokens_status"),
+            clean.get("cost_usd"),
         ),
     )
 
@@ -295,12 +332,24 @@ def reconcile_jsonl(events_file: Path, db_path: Path, retention_days: int = 14, 
                 "files": rec.get("files") or [],
                 "result": rec.get("result", "ok"),
                 "tokens_estimate": rec.get("tokens_estimate", 0),
+                "tokens_status": rec.get("tokens_status"),
+                "cost_usd": rec.get("cost_usd"),
             })
             try:
                 before = conn.total_changes
                 insert_event_row(conn, clean)
                 if conn.total_changes > before:
                     inserted += 1
+                elif clean.get("tokens_status") is not None or clean.get("cost_usd") is not None:
+                    conn.execute(
+                        """
+                        UPDATE events
+                        SET tokens_status = COALESCE(tokens_status, ?),
+                            cost_usd = COALESCE(cost_usd, ?)
+                        WHERE event_id = ? AND (tokens_status IS NULL OR cost_usd IS NULL)
+                        """,
+                        (clean.get("tokens_status"), clean.get("cost_usd"), clean["event_id"]),
+                    )
             except (sqlite3.Error, ValueError, TypeError):
                 continue
     return inserted
@@ -374,6 +423,8 @@ def flush_outbox(
                                 "files": json.loads(r["files_json"] or "[]"),
                                 "result": r["result"],
                                 "tokens_estimate": r["tokens_estimate"],
+                                "tokens_status": r["tokens_status"],
+                                "cost_usd": r["cost_usd"],
                             }
                             for r in rows
                         ],

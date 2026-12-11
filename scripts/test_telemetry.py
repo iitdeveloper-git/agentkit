@@ -42,7 +42,7 @@ class TelemetryTests(unittest.TestCase):
             "task_id": task_id,
             "event_type": "hook_posttooluse",
             "tool": "Bash",
-            "summary": "token=secret_999999 sendrin_abc.xyz",
+            "summary": "token=secret_999999 tok_abcdefgh.xyz123",
             "files": ["a.py"],
             "result": "ok",
             "tokens_estimate": 10,
@@ -57,8 +57,16 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(clean["tokens_status"], "recorded")
         self.assertEqual(clean["cost_usd"], 0.0125)
         self.assertNotIn("secret_999999", clean["summary"])
-        self.assertNotIn("sendrin_abc.xyz", clean["summary"])
+        self.assertNotIn("tok_abcdefgh.xyz123", clean["summary"])
         self.assertEqual(clean["summary"].count("[REDACTED]"), 2)
+
+        # Negative tests: ordinary identifiers/filenames must not be redacted
+        benign = "files: key_utils.test.py pk_columns.append tok_stream.next sk_buff.len"
+        self.assertEqual(to.redact(benign), benign)
+
+        # Optional per-project pattern via env var
+        with mock.patch.dict(os.environ, {"AGENTKIT_EXTRA_SECRET_PATTERNS": r"\bcustom_[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_.-]{3,}"}):
+            self.assertEqual(to.redact("leak custom_abc.xyz ok"), "leak [REDACTED] ok")
 
     def test_runtime_model_fallback_and_tokens_cli(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -70,17 +78,121 @@ class TelemetryTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
             subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
 
-            env = os.environ | {"AGENTKIT_DISABLE_BG": "1", "AGENT_RUNTIME": "antigravity", "AGENT_ROLE": "builder", "AGENT_TASK_ID": "T-M"}
-            env.pop("AGENT_MODEL", None)
+            base_env = os.environ | {
+                "AGENTKIT_DISABLE_BG": "1",
+                "AGENT_RUNTIME": "antigravity",
+                "AGENT_ROLE": "builder",
+                "AGENT_TASK_ID": "T-M",
+            }
+            # 1) Unset AGENT_MODEL -> runtime fallback
+            env_unset = dict(base_env)
+            env_unset.pop("AGENT_MODEL", None)
             subprocess.run(
-                [sys.executable, str(TEMPLATES / "log_event.py"), "--event-type", "token_usage", "--tokens-status", "unavailable", "--summary", "test"],
+                [sys.executable, str(TEMPLATES / "log_event.py"), "--event-type", "token_usage", "--tokens-status", "unavailable", "--summary", "unset"],
                 cwd=str(repo),
-                env=env,
+                env=env_unset,
                 check=True,
             )
-            row = json.loads((repo / "logs" / "events.jsonl").read_text(encoding="utf-8").splitlines()[-1])
-            self.assertEqual(row["model"], "gemini")
-            self.assertEqual(row["tokens_status"], "unavailable")
+            # 2) unknown / DEFAULT / whitespace -> runtime fallback; empty runtime -> ""
+            for model_val, rt_val, expected_model in (
+                ("unknown", "antigravity", "gemini"),
+                ("DEFAULT", "claude", "claude-sonnet"),
+                ("   ", "codex", "gpt-codex"),
+                ("unknown", "", ""),
+            ):
+                env_case = base_env | {"AGENT_MODEL": model_val, "AGENT_RUNTIME": rt_val}
+                subprocess.run(
+                    [
+                        sys.executable,
+                        str(TEMPLATES / "log_event.py"),
+                        "--event-type",
+                        "token_usage",
+                        "--tokens-status",
+                        "recorded",
+                        "--cost-usd",
+                        "0.042",
+                        "--summary",
+                        "case",
+                    ],
+                    cwd=str(repo),
+                    env=env_case,
+                    check=True,
+                )
+                last = json.loads((repo / "logs" / "events.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+                self.assertEqual(last["model"], expected_model)
+
+            rows = [json.loads(l) for l in (repo / "logs" / "events.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+            rec_row = rows[-1]
+            db_path = repo / ".agentkit" / "state.db"
+            with sqlite3.connect(db_path) as conn:
+                db_row = conn.execute("SELECT model, tokens_status, cost_usd FROM events WHERE event_id = ?", (rec_row["event_id"],)).fetchone()
+            self.assertEqual(db_row[0], "")
+            self.assertEqual(db_row[1], "recorded")
+            self.assertAlmostEqual(db_row[2], 0.042)
+
+            # 3) Legacy DB with synced + unsynced rows + half-migrated schema + idempotent init_db
+            legacy_db = repo / ".agentkit" / "legacy.db"
+            with sqlite3.connect(legacy_db) as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE events (
+                        event_id TEXT PRIMARY KEY, schema_version TEXT NOT NULL, ts TEXT NOT NULL,
+                        repo TEXT NOT NULL, machine_id TEXT NOT NULL, session_id TEXT,
+                        parent_session_id TEXT, runtime TEXT, model TEXT, agent TEXT NOT NULL,
+                        parent_agent TEXT, task_id TEXT NOT NULL, event_type TEXT NOT NULL,
+                        tool TEXT, summary TEXT, files_json TEXT, result TEXT,
+                        tokens_estimate INTEGER DEFAULT 0, tokens_status TEXT, synced INTEGER NOT NULL DEFAULT 0, synced_at TEXT
+                    )
+                    """
+                )
+                now_ts = datetime.now(timezone.utc).isoformat()
+                conn.execute(
+                    "INSERT INTO events (event_id, schema_version, ts, repo, machine_id, agent, task_id, event_type, synced) VALUES (?, '1.0', ?, 'app', 'm1', 'builder', 'T-1', 'tool_call', 0)",
+                    ("legacy-unsynced", now_ts),
+                )
+                conn.execute(
+                    "INSERT INTO events (event_id, schema_version, ts, repo, machine_id, agent, task_id, event_type, synced, synced_at) VALUES (?, '1.0', ?, 'app', 'm1', 'builder', 'T-1', 'tool_call', 1, ?)",
+                    ("legacy-synced", now_ts, now_ts),
+                )
+                conn.execute(
+                    "INSERT INTO events (event_id, schema_version, ts, repo, machine_id, agent, task_id, event_type, synced) VALUES (?, '1.0', ?, 'app', 'm1', 'builder', 'T-M', 'token_usage', 0)",
+                    (rec_row["event_id"], now_ts),
+                )
+                to.init_db(conn)
+                to.init_db(conn)  # idempotent second call
+
+            inserted = to.reconcile_jsonl(repo / "logs" / "events.jsonl", legacy_db, retention_days=14)
+            self.assertEqual(inserted, len(rows) - 1)  # rec_row already existed -> backfilled, not counted as inserted
+            with sqlite3.connect(legacy_db) as conn:
+                migrated_row = conn.execute("SELECT tokens_status, cost_usd FROM events WHERE event_id = ?", (rec_row["event_id"],)).fetchone()
+            self.assertEqual(migrated_row[0], "recorded")
+            self.assertAlmostEqual(migrated_row[1], 0.042)
+
+            # 4) flush_outbox sends tokens_status and cost_usd (including null for legacy rows)
+            sent_payloads: list[dict] = []
+
+            class _Resp:
+                status = 200
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+
+            class _Opener:
+                def open(self, req, timeout=1.5):
+                    sent_payloads.append(json.loads(req.data.decode("utf-8")))
+                    return _Resp()
+
+            with (
+                mock.patch.dict(os.environ, {"AGENTKIT_CONSOLE_URL": "https://console.example.com", "AGENTKIT_INGEST_TOKEN": "tok"}),
+                mock.patch.object(to.urllib.request, "build_opener", return_value=_Opener()),
+            ):
+                flushed = to.flush_outbox(legacy_db, repo / ".agentkit" / "flush.lock")
+            self.assertGreaterEqual(flushed, 2)
+            by_id = {e["event_id"]: e for e in sent_payloads[0]["events"]}
+            self.assertIn("tokens_status", by_id["legacy-unsynced"])
+            self.assertIsNone(by_id["legacy-unsynced"]["tokens_status"])
+            self.assertIsNone(by_id["legacy-unsynced"]["cost_usd"])
+            self.assertEqual(by_id[rec_row["event_id"]]["tokens_status"], "recorded")
+            self.assertAlmostEqual(by_id[rec_row["event_id"]]["cost_usd"], 0.042)
 
     def test_resolve_main_root_across_root_subdir_and_worktree(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 SECRET_PATTERNS = [
-    re.compile(r"sendrin_[A-Za-z0-9_-]+\.[A-Za-z0-9_.-]+"),
+    re.compile(r"\b(?:sk|pk|ak|tok|key)_[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_.-]{3,}"),
     re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
     re.compile(r"(?i)(api_key|secret|password|token|pepper|fernet)([\"'\s:=]+)[^\s\"']{6,}"),
 ]
@@ -192,11 +192,18 @@ def init_db(conn: sqlite3.Connection) -> None:
             files_json TEXT,
             result TEXT,
             tokens_estimate INTEGER DEFAULT 0,
+            tokens_status TEXT,
+            cost_usd REAL,
             synced INTEGER NOT NULL DEFAULT 0,
             synced_at TEXT
         )
         """
     )
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(events)").fetchall()}
+    if "tokens_status" not in cols:
+        conn.execute("ALTER TABLE events ADD COLUMN tokens_status TEXT")
+    if "cost_usd" not in cols:
+        conn.execute("ALTER TABLE events ADD COLUMN cost_usd REAL")
 
 
 def insert_event_row(conn: sqlite3.Connection, clean: dict[str, Any]) -> None:
@@ -205,8 +212,8 @@ def insert_event_row(conn: sqlite3.Connection, clean: dict[str, Any]) -> None:
         INSERT OR IGNORE INTO events (
             event_id, schema_version, ts, repo, machine_id, session_id, parent_session_id,
             runtime, model, agent, parent_agent, task_id, event_type, tool, summary,
-            files_json, result, tokens_estimate, synced
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            files_json, result, tokens_estimate, tokens_status, cost_usd, synced
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
         """,
         (
             clean["event_id"],
@@ -227,6 +234,8 @@ def insert_event_row(conn: sqlite3.Connection, clean: dict[str, Any]) -> None:
             json.dumps(clean["files"]),
             clean["result"],
             int(clean.get("tokens_estimate") or 0),
+            clean.get("tokens_status"),
+            clean.get("cost_usd"),
         ),
     )
 
@@ -295,6 +304,8 @@ def reconcile_jsonl(events_file: Path, db_path: Path, retention_days: int = 14, 
                 "files": rec.get("files") or [],
                 "result": rec.get("result", "ok"),
                 "tokens_estimate": rec.get("tokens_estimate", 0),
+                "tokens_status": rec.get("tokens_status"),
+                "cost_usd": rec.get("cost_usd"),
             })
             try:
                 before = conn.total_changes
@@ -374,6 +385,8 @@ def flush_outbox(
                                 "files": json.loads(r["files_json"] or "[]"),
                                 "result": r["result"],
                                 "tokens_estimate": r["tokens_estimate"],
+                                "tokens_status": r["tokens_status"],
+                                "cost_usd": r["cost_usd"],
                             }
                             for r in rows
                         ],

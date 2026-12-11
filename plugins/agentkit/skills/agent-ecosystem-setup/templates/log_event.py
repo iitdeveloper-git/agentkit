@@ -183,7 +183,7 @@ def main() -> int:
     if args.agent == "unknown" and args.from_hook:
         args.agent = "orchestrator"
 
-    if not args.model and args.runtime:
+    if (not args.model or args.model.strip().lower() in {"unknown", "default"}) and args.runtime:
         args.model = {"claude": "claude-sonnet", "antigravity": "gemini", "codex": "gpt-codex"}.get(args.runtime, args.runtime)
 
     if session_id and args.agent not in {"", "unknown", "orchestrator"}:

@@ -1,9 +1,13 @@
 # Changelog
 
-## Unreleased (v1.2.0)
+## Unreleased (v1.2.1)
+- **Telemetry SQLite persistence & attribution (`templates/telemetry_outbox.py`, `templates/log_event.py`, `scripts/test_telemetry.py`):** add `tokens_status` and `cost_usd` columns (plus safe `ALTER TABLE` migration for existing `.agentkit/state.db`), forward them in `insert_event_row`, `reconcile_jsonl`, and `flush_outbox`, normalize `"unknown"` / `"default"` `AGENT_MODEL` via runtime fallback, and replace project-specific secret regexes with generic patterns.
+- **Pre-review gate & Phase 0 Console registration (`references/quality-control.md`, `references/questions.md`, `templates/ecosystem.yaml`):** add pre-review spec/edge-case checklist, `AGENT_MODEL` requirement, Phase 0 Q51 (`Connect to AgentKit Console?`), and `display_name`/`product`/`console` fields in `templates/ecosystem.yaml`.
+
+## v1.2.0 — 2026-12-11
 - **Outcome tracking fields (`templates/task.md`, `references/roles.md`):** add `Outcome owner`, `Expected outcome` (defined before work starts by `product-manager` for product tasks or `cto` for technical tasks, locked once claimed), and `Outcome result` (`pending | met | partial | not_met | pending_measurement | unknown`), with matching `product-manager`, `cto`, and `builder` duties.
 
-## Unreleased (v1.1.1)
+## v1.1.1 — 2026-12-11
 - **Expanded telemetry test suite (`scripts/test_telemetry.py`):** added tests for WAL lock fallback (`OperationalError`), 4-thread concurrent WAL writes + reconciliation, `git-common-dir` subprocess fallback, `synced` `0 -> 1` transitions & `synced_at` timestamps, unsafe HTTP URL refusal, 4-thread atomic `session-roles.json` writes, stale `O_EXCL` lock breaking, and `<= 1/min` dashboard debounce.
 
 ## v1.1.0 — 2026-12-11

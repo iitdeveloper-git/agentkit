@@ -42,7 +42,7 @@ class TelemetryTests(unittest.TestCase):
             "task_id": task_id,
             "event_type": "hook_posttooluse",
             "tool": "Bash",
-            "summary": "token=secret_999999 sendrin_abc.xyz",
+            "summary": "token=secret_999999 tok_abc.xyz",
             "files": ["a.py"],
             "result": "ok",
             "tokens_estimate": 10,
@@ -57,7 +57,7 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(clean["tokens_status"], "recorded")
         self.assertEqual(clean["cost_usd"], 0.0125)
         self.assertNotIn("secret_999999", clean["summary"])
-        self.assertNotIn("sendrin_abc.xyz", clean["summary"])
+        self.assertNotIn("tok_abc.xyz", clean["summary"])
         self.assertEqual(clean["summary"].count("[REDACTED]"), 2)
 
     def test_runtime_model_fallback_and_tokens_cli(self) -> None:
@@ -70,17 +70,63 @@ class TelemetryTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
             subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
 
-            env = os.environ | {"AGENTKIT_DISABLE_BG": "1", "AGENT_RUNTIME": "antigravity", "AGENT_ROLE": "builder", "AGENT_TASK_ID": "T-M"}
-            env.pop("AGENT_MODEL", None)
+            env = os.environ | {
+                "AGENTKIT_DISABLE_BG": "1",
+                "AGENT_RUNTIME": "antigravity",
+                "AGENT_MODEL": "unknown",
+                "AGENT_ROLE": "builder",
+                "AGENT_TASK_ID": "T-M",
+            }
             subprocess.run(
-                [sys.executable, str(TEMPLATES / "log_event.py"), "--event-type", "token_usage", "--tokens-status", "unavailable", "--summary", "test"],
+                [
+                    sys.executable,
+                    str(TEMPLATES / "log_event.py"),
+                    "--event-type",
+                    "token_usage",
+                    "--tokens-status",
+                    "recorded",
+                    "--cost-usd",
+                    "0.042",
+                    "--summary",
+                    "test",
+                ],
                 cwd=str(repo),
                 env=env,
                 check=True,
             )
             row = json.loads((repo / "logs" / "events.jsonl").read_text(encoding="utf-8").splitlines()[-1])
             self.assertEqual(row["model"], "gemini")
-            self.assertEqual(row["tokens_status"], "unavailable")
+            self.assertEqual(row["tokens_status"], "recorded")
+            self.assertAlmostEqual(row["cost_usd"], 0.042)
+
+            db_path = repo / ".agentkit" / "state.db"
+            with sqlite3.connect(db_path) as conn:
+                db_row = conn.execute("SELECT model, tokens_status, cost_usd FROM events WHERE event_id = ?", (row["event_id"],)).fetchone()
+            self.assertEqual(db_row[0], "gemini")
+            self.assertEqual(db_row[1], "recorded")
+            self.assertAlmostEqual(db_row[2], 0.042)
+
+            # Verify legacy state.db migration + reconcile_jsonl preserves tokens_status and cost_usd
+            legacy_db = repo / ".agentkit" / "legacy.db"
+            with sqlite3.connect(legacy_db) as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE events (
+                        event_id TEXT PRIMARY KEY, schema_version TEXT NOT NULL, ts TEXT NOT NULL,
+                        repo TEXT NOT NULL, machine_id TEXT NOT NULL, session_id TEXT,
+                        parent_session_id TEXT, runtime TEXT, model TEXT, agent TEXT NOT NULL,
+                        parent_agent TEXT, task_id TEXT NOT NULL, event_type TEXT NOT NULL,
+                        tool TEXT, summary TEXT, files_json TEXT, result TEXT,
+                        tokens_estimate INTEGER DEFAULT 0, synced INTEGER NOT NULL DEFAULT 0, synced_at TEXT
+                    )
+                    """
+                )
+            inserted = to.reconcile_jsonl(repo / "logs" / "events.jsonl", legacy_db, retention_days=14)
+            self.assertEqual(inserted, 1)
+            with sqlite3.connect(legacy_db) as conn:
+                migrated_row = conn.execute("SELECT tokens_status, cost_usd FROM events WHERE event_id = ?", (row["event_id"],)).fetchone()
+            self.assertEqual(migrated_row[0], "recorded")
+            self.assertAlmostEqual(migrated_row[1], 0.042)
 
     def test_resolve_main_root_across_root_subdir_and_worktree(self) -> None:
         with tempfile.TemporaryDirectory() as td:

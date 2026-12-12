@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.3.0 — 2026-12-12
+- **Feature engine (`templates/feature*.py`, `/feature`):** one request goes from PM decision to reviewed and tested code on the integration branch. The script orders the steps, runs the test/lint/type commands itself, binds review and test verdicts to a commit, runs independent jobs in parallel and merges one at a time. Records use the formats AgentKit Console reads.
+- **`autonomy.mode: release-approval` (opt-in):** Medium and High tasks can merge to the integration branch without per-task approval. Default unchanged.
+- **Setup:** `scaffold.sh` installs the engine and command without overwriting existing files.
+
 ## v1.2.2 — 2026-12-11
 - **Model attribution (`templates/log_event.py`):** an `unknown` / `default` `AGENT_MODEL` no longer overrides or overwrites the model already recorded for the session.
 - **Redaction (`templates/telemetry_outbox.py`):** the keyword pattern is selected by group count, so adding a project pattern to `SECRET_PATTERNS` can't crash the logger on a JWT.

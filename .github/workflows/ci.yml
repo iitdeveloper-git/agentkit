@@ -45,3 +45,14 @@ jobs:
           python-version: "3.13"
       - name: Run telemetry unit tests
         run: python3 -m unittest -v scripts/test_telemetry.py
+
+  feature-tests:
+    name: feature-tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Run feature engine tests
+        run: python3 -B -m unittest -v scripts/test_feature.py

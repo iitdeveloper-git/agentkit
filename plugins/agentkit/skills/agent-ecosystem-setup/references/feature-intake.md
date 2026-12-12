@@ -9,6 +9,24 @@ The owner submits a request in plain words through the `/feature` workflow (or b
 
 Requests can be vague. Clarifying them is the PM's job.
 
+## The engine
+
+`scripts/agents/feature` runs this flow and refuses to skip a step; `/feature` (Claude Code) drives it. In other editors, tell the agent to follow `.claude/commands/feature.md`.
+
+| Command | Who | Meaning |
+|---|---|---|
+| `feature new "<request>"` | session | start a feature |
+| `feature next` | session | every job that is ready now; independent jobs run in parallel |
+| `feature submit <job> --claim C --result f.json` | session | hand in proof; the script runs the tests itself |
+| `feature answer <FEAT> "..."` | session, with the owner's words | answer the PM |
+| `feature status` | anyone | where everything is |
+| `feature approve <TASK>` | **owner, in a terminal** | allow a held task to merge |
+| `feature override <FEAT> build --reason "..."` | **owner, in a terminal** | overrule a refusal |
+| `feature retry <TASK>` | **owner, in a terminal** | try a stopped task again |
+| `feature next --resume` | session | take over jobs from a session that stopped |
+
+Limits: the script cannot prove that review and code came from different agents. It deploys nothing and never touches the default branch. State lives in `.agentkit/features/` on one machine; briefs, task files and discussions are left uncommitted in the main checkout.
+
 ## Flow
 
 ```

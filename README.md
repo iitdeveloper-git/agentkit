@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.2.2-3b82f6?style=for-the-badge" alt="Version 1.2.2" />
+  <img src="https://img.shields.io/badge/version-1.3.0-3b82f6?style=for-the-badge" alt="Version 1.3.0" />
   <img src="https://img.shields.io/badge/status-stable-22c55e?style=for-the-badge" alt="Status: stable" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-22c55e?style=for-the-badge" alt="Apache 2.0 License" /></a>
 </p>
@@ -223,6 +223,18 @@ claude plugin install agentkit@iitdeveloper
 
 ---
 
+## 🚀 Ask for a feature
+
+After setup, in Claude Code:
+
+```
+/feature Customers want delivery reports on WhatsApp
+```
+
+The product manager decides whether to build it. If yes, the team designs it, builds independent tasks in parallel, runs your tests, reviews and tests each change, and merges what your autonomy settings allow into `dev`. You approve what is held back with `feature approve`. Claude Code asks permission to run the engine script, your tests and `git commit`; in a non-interactive run it stops unless you have allowed them. The terminal check on owner commands guards against mistakes, not against a hostile agent with a shell. It does not deploy and never touches `main`; your session must stay open (a stopped run resumes on the same machine).
+
+---
+
 ## 📦 Install
 
 <details open>
@@ -274,8 +286,6 @@ bash plugins/agentkit/skills/agent-ecosystem-setup/scripts/scaffold.sh --dry-run
 bash plugins/agentkit/skills/agent-ecosystem-setup/scripts/scaffold.sh             # create
 ```
 </details>
-
-> 🔒 The repo is currently private, so only people with access can install the plugin.
 
 ---
 

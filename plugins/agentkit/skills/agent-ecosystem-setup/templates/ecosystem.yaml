@@ -84,6 +84,7 @@ guardrails:
 
 autonomy:
   level: C                    # C -> B needs owner approval; A = everything manual
+  mode: gated                 # gated | release-approval (team merges to integration; owner approves the release)
   max_parallel_builders: 3
   promotion: {min_tasks: 20, max_rejection_rate: 0.15, stable_test_runs: 5, requires_bot_account: true}
   downgrade: {rejection_rate_over_last_10: 0.25, failed_smoke_in_a_row: 2}

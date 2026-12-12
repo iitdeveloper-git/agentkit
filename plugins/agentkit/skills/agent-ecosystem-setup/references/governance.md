@@ -54,6 +54,8 @@ The **capability profile caps autonomy** (`capability-profiles.md` Step 4): Mini
 - **Level B**: Low is automatic; Medium gets one batch approval per day; night runs are allowed; High waits for the owner per item.
 - **Level A (fallback)**: everything waits.
 
+**Release approval (opt-in, `autonomy.mode: release-approval`):** the feature engine also merges Medium and High tasks into the integration branch after its gate, review and test pass; the owner approves the release instead of each task. Enforcement paths, secret-like files, Level A and projects without a test command still wait for the owner. The default, `gated`, keeps the levels above.
+
 **Promotion C → B**: the manager *proposes* it when all of these hold: ≥ 20 tasks done, owner rejection rate ≤ 15%, zero guardrail incidents or secret leaks, the test suite stable over the last 5 runs, **a separate bot account with a repo-scoped token for the agents**, and Layer 2 either fully enforced or its compensating controls verified. Only the owner can approve it.
 
 **Automatic downgrade** (one level): rejection rate > 25% over the last 10 tasks, a guardrail incident, 2 consecutive failed dev smoke tests, or a budget overrun. Tell the owner why.

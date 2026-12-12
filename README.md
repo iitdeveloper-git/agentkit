@@ -54,7 +54,7 @@ One AI agent running loose in a repo gives you drift, bloat and risky changes. *
 <td width="50%" valign="top">
 
 ### 👥 A full AI team
-**CTO** · **Product Manager** · Engineering Manager · Architect · Builders · Reviewer · Tester · Security · UI/UX · Docs · Market Analyst · Sales & Marketing · Verifier.
+**CTO** · **Product Manager** · Engineering Manager · Architect · Builders · Reviewer · Tester · Security · Deployer · Orchestrator · Verifier · UI/UX · Docs · Market Analyst · Sales & Marketing.
 Roles have clear ownership and hard limits. Optional roles can be switched off per project.
 
 </td>
@@ -156,13 +156,15 @@ flowchart TB
     PM --> SM["📣 Sales & Marketing"]
     CTO --> EM["🧑‍💼 Engineering Manager<br/>queue · risk classes · digest"]
     EM --> AR["📐 Architect"]
-    EM --> BU["🔨 Builders"]
+    EM --> BU["🔨 Builder"]
     EM --> RV["🔎 Reviewer"]
     EM --> TE["🧪 Tester"]
     EM --> SE["🛡️ Security"]
-    EM --> UX["🎨 UI/UX"]
-    EM --> DO["📚 Docs"]
-    EM --> VE["🚦 Verifier"]
+    AR --> DE["🚀 Deployer"]
+    BU --> OR["🤖 Orchestrator"]
+    RV --> VE["🚦 Verifier"]
+    TE --> UX["🎨 UI/UX"]
+    SE --> DO["📚 Docs"]
 ```
 
 ### 🧠 The learning loop

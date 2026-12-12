@@ -20,25 +20,17 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True  # never leave __pycache__ in the user's project
 
-from telemetry_outbox import machine_id, redact, resolve_main_root  # noqa: E402
+from telemetry_outbox import (  # noqa: E402
+    MISTAKE_CATEGORIES, MISTAKE_SEVERITIES, MISTAKES_SCHEMA, machine_id, redact, resolve_main_root,
+)
 
 MAIN_ROOT = resolve_main_root(Path(__file__).resolve().parents[2])
 LEDGER = MAIN_ROOT / "logs" / "mistakes.jsonl"
 STATE_DB = MAIN_ROOT / ".agentkit" / "state.db"
 # Extend per project in ecosystem.yaml notes; keep in step with references/quality-control.md.
-CATEGORIES = (
-    "untested-output", "wrong-contract", "unsafe-shortcut", "vacuous-check",
-    "process-violation", "scope-creep", "security", "regression",
-)
-SEVERITIES = ("low", "medium", "high", "critical")
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS mistakes (
-    mistake_id TEXT PRIMARY KEY, schema_version TEXT NOT NULL, ts TEXT NOT NULL, repo TEXT NOT NULL,
-    machine_id TEXT NOT NULL, agent TEXT NOT NULL, model TEXT NOT NULL, runtime TEXT NOT NULL,
-    task_id TEXT NOT NULL, category TEXT NOT NULL, severity TEXT NOT NULL, files_json TEXT,
-    caught_by TEXT NOT NULL, description TEXT NOT NULL, check_added TEXT,
-    synced INTEGER NOT NULL DEFAULT 0, synced_at TEXT)
-"""
+CATEGORIES = MISTAKE_CATEGORIES
+SEVERITIES = MISTAKE_SEVERITIES
+SCHEMA = MISTAKES_SCHEMA
 
 
 def store(entries: list[dict]) -> None:

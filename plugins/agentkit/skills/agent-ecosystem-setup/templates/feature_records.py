@@ -75,3 +75,31 @@ def move_task(root: Path, tid: str, queue: str) -> None:
             if target != path:
                 path.unlink()
             return
+
+
+def _feature_doc(root: Path, fid: str, name: str, text: str) -> None:
+    path = root / "docs" / "agent-ecosystem" / "features" / fid / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(redact(text), encoding="utf-8")
+
+
+def write_brief(root: Path, state: dict) -> None:
+    results = state["results"]
+    intake, decision = results.get("intake", {}), results["decision"]
+    research = "\n".join(f"- **{k.partition('.')[2]}:** {v['findings']}" for k, v in results.items()
+                         if k.startswith("research."))
+    rice = ", ".join(f"{k.upper()}={v}" for k, v in decision["rice"].items())
+    _feature_doc(root, state["id"], "brief.md", (
+        f"# Feature Decision Brief: {state['id']}\n\n- Request: {state['request']}\n"
+        f"- Verdict: **{decision['verdict']}** ({rice})\n\n## Problem\n{intake.get('problem', '')}\n\n"
+        f"## User and success metric\n{intake.get('user', '')} | {intake.get('metric', '')}\n\n"
+        f"## Research\n{research}\n\n## Reason\n{decision['reason']}\n\n"
+        f"## Alternative\n{decision.get('alternative') or 'none'}\n"
+    ))
+
+
+def write_report(root: Path, state: dict, summary: str) -> None:
+    tasks = "\n".join(f"- {tid} ({t['risk']}): {t['title']} | {t['stage']}, {t['failures']} failed tries"
+                      for tid, t in state["tasks"].items())
+    _feature_doc(root, state["id"], "report.md",
+                 f"# Report: {state['id']}\n\n{summary}\n\n## Tasks\n{tasks}\n")

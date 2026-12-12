@@ -438,7 +438,7 @@ class Proof(Repo):
 
 class Merge(Repo):
     def release_mode(self, *more: tuple[str, str]) -> None:
-        self.configure(("  level: C ", "  mode: release-approval\n  level: C "), *more)
+        self.configure(("mode: gated ", "mode: release-approval "), *more)
         self.git("commit", "-qam", "release mode")
 
     def test_low_risk_merges_to_dev(self) -> None:
@@ -609,6 +609,68 @@ elif cmd == 'merge':
         self.finish()  # opens the pull request
         self.jobs()  # sees the failed check
         self.assertEqual(self.stage(), "build")
+
+
+class Finish(Repo):
+    def test_full_run_to_report(self) -> None:
+        self.to_build()
+        self.assertTrue((self.root / "docs" / "agent-ecosystem" / "features" / "FEAT-001" / "brief.md").is_file())
+        self.finish()
+        jobs = self.jobs()
+        self.assertEqual(sorted(j["role"] for j in jobs), ["docs-writer", "sales-marketing"])
+        for j in jobs:
+            self.ok(j, {"summary": "written"})
+        report = self.jobs()[0]
+        self.assertEqual(report["role"], "manager")
+        self.ok(report, {"summary": "Delivery reports are on dev"})
+        self.assertEqual(self.state()["status"], "done")
+        self.assertEqual(self.jobs(), [])
+        path = self.root / "docs" / "agent-ecosystem" / "features" / "FEAT-001" / "report.md"
+        self.assertIn("Delivery reports are on dev", path.read_text())
+
+    def test_no_docs_roles_goes_straight_to_report(self) -> None:
+        self.configure(("docs-writer, sales-marketing, ", ""))
+        self.git("commit", "-qam", "roles")
+        self.to_build()
+        self.finish()
+        self.assertEqual([j["role"] for j in self.jobs()], ["manager"])
+
+
+class Scaffold(Repo):
+    def scaffold(self, project: Path) -> str:
+        self.git("init", "-q", "-b", "main", cwd=project)
+        return subprocess.run(["bash", str(SKILL / "scripts" / "scaffold.sh")], cwd=project, env=self.env,
+                              check=True, capture_output=True, text=True).stdout
+
+    def project(self) -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return Path(tmp.name).resolve()
+
+    def test_scaffold_installs_a_working_engine(self) -> None:
+        project = self.project()
+        self.scaffold(project)
+        self.assertTrue((project / ".claude" / "commands" / "feature.md").is_file())
+        self.assertIn(".worktrees/", (project / ".gitignore").read_text())
+        res = subprocess.run([str(project / "scripts" / "agents" / "feature"), "new", "x"], cwd=project,
+                             env=self.env, capture_output=True, text=True)
+        self.assertEqual((res.returncode, res.stdout.strip()), (0, "FEAT-001"), res.stderr)
+        res = subprocess.run([str(project / "scripts" / "agents" / "feature"), "next"], cwd=project,
+                             env=self.env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("warning", res.stderr)
+
+    def test_scaffold_keeps_existing_files(self) -> None:
+        project = self.project()
+        mine = project / ".claude" / "commands" / "feature.md"
+        mine.parent.mkdir(parents=True)
+        mine.write_text("mine")
+        (project / "scripts" / "agents").mkdir(parents=True)
+        (project / "scripts" / "agents" / "feature").write_text("mine too")
+        out = self.scaffold(project)
+        self.assertEqual(mine.read_text(), "mine")
+        self.assertEqual((project / "scripts" / "agents" / "feature").read_text(), "mine too")
+        self.assertIn("exists, skipped  .claude/commands/feature.md", out)
 
 
 if __name__ == "__main__":

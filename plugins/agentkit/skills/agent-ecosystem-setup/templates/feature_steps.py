@@ -20,8 +20,11 @@ STAGE_ROLES = {
     "decision": ("product-manager",),
     "design": ("architect", "security", "ui-ux-designer"),
     "plan": ("manager",),
+    "docs": ("docs-writer", "sales-marketing"),
+    "report": ("manager",),
 }
-NEXT_STAGE = {"intake": "research", "research": "decision", "decision": "design", "design": "plan", "plan": "build"}
+NEXT_STAGE = {"intake": "research", "research": "decision", "decision": "design", "design": "plan", "plan": "build",
+              "build": "docs", "docs": "report"}
 VERDICTS = ("BUILD", "LATER", "REJECT", "NEEDS_INFO")
 RISKS = ("Low", "Medium", "High")
 REVIEW_VERDICTS = ("approved", "changes_requested")
@@ -47,6 +50,8 @@ def result_schema(stage: str, role: str) -> dict:
     if stage == "plan":
         return {"tasks": "list of {title, risk: Low|Medium|High, depends_on: [index in this list], "
                          "acceptance: [text]}"}
+    if stage in ("docs", "report"):
+        return {"summary": "text: what you wrote or what the CEO needs to know"}
     return {"findings": "text"}
 
 
@@ -95,6 +100,8 @@ def validate(root: Path, stage: str, role: str, result: object) -> dict:
         _text(result, "premortem")
     elif stage == "plan":
         _validate_tasks(result["tasks"])
+    elif stage in ("docs", "report"):
+        _text(result, "summary")
     else:
         _text(result, "findings")
     return result
@@ -139,6 +146,17 @@ def job_key(stage: str, role: str) -> str:
 
 def stage_roles(cfg: Config, stage: str) -> list[str]:
     return [r for r in STAGE_ROLES[stage] if r in cfg.roles]
+
+
+def advance(cfg: Config, state: dict) -> None:
+    """Move to the next stage, passing over stages whose roles are all turned off."""
+    stage = NEXT_STAGE.get(state["stage"])
+    if not stage:
+        state["status"] = "done"
+        return
+    state["stage"] = stage
+    if stage in STAGE_ROLES and not stage_roles(cfg, stage):
+        advance(cfg, state)
 
 
 def make_job(root: Path, state: dict, job_id: str, step: str, role: str, schema: dict, context: dict) -> dict:
@@ -269,7 +287,7 @@ def _apply(state: dict, cfg: Config, stage: str, role: str, result: dict) -> Non
             state.update(status="ended", note=note)
         return
     if all(job_key(stage, r) in state["results"] for r in stage_roles(cfg, stage)):
-        state["stage"] = NEXT_STAGE[stage]
+        advance(cfg, state)
 
 
 def find_task(root: Path, tid: str) -> dict:
@@ -409,8 +427,6 @@ def _merge_step(root: Path, cfg: Config, state: dict, tid: str) -> None:
     records.move_task(root, tid, "done")
     records.log(root, "manager", tid, "merged", summary=f"merged into {cfg.integration_branch}")
     records.discuss(root, tid, "manager", f"merged {task['commit'][:9]} into {cfg.integration_branch}")
-    if all(t["stage"] == "done" for t in state["tasks"].values()):
-        state["stage"] = "docs"
 
 
 def try_merge(root: Path, cfg: Config, tid: str) -> None:
@@ -431,7 +447,7 @@ def try_merge(root: Path, cfg: Config, tid: str) -> None:
             if state["status"] != "running":
                 latest.update(status=state["status"], note=state["note"])
             if all(t["stage"] == "done" for t in latest["tasks"].values()) and latest["stage"] == "build":
-                latest["stage"] = "docs"
+                advance(cfg, latest)
             fs.save_feature(root, latest)
 
 
@@ -474,7 +490,12 @@ def submit(root: Path, job_id: str, claim: str, result: object) -> None:
         _apply(state, cfg, stage, role, checked)
         del state["claims"][job_id]
         fs.save_feature(root, state)
-        summary = str(checked.get("verdict") or checked.get("findings") or f"{stage} submitted")
+        summary = str(checked.get("verdict") or checked.get("findings") or checked.get("summary")
+                      or f"{stage} submitted")
+        if stage == "decision":
+            records.write_brief(root, state)
+        if stage == "report":
+            records.write_report(root, state, checked["summary"])
         records.log(root, role, fid, "job_submitted", summary=summary)
         records.discuss(root, fid, role, f"{stage}: {summary}")
 

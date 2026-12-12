@@ -1,5 +1,8 @@
 # Changelog
 
+## v1.3.1 — 2026-12-12
+- **Host-project lint:** the Python scripts copied into a repo now opt out of its ruff and flake8 checks and formatting, so installing them no longer fails that repo's CI. A repo that installed the 1.3.0 engine must replace those files by hand: setup never overwrites.
+
 ## v1.3.0 — 2026-12-12
 - **Feature engine (`templates/feature*.py`, `/feature`):** one request goes from PM decision to reviewed and tested code on the integration branch. The script orders the steps, runs the test/lint/type commands itself, binds review and test verdicts to a commit, runs independent jobs in parallel and merges one at a time. Records use the formats AgentKit Console reads.
 - **`autonomy.mode: release-approval` (opt-in):** Medium and High tasks can merge to the integration branch without per-task approval. Default unchanged.

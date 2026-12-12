@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# Vendored by AgentKit and tested there: exempt from this project's lint and format rules.
+# ruff: noqa
+# flake8: noqa
+# fmt: off
 """Stdlib-only telemetry outbox, redaction, attribution, and locking helpers for AgentKit."""
 
 from __future__ import annotations

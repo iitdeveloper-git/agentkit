@@ -1,3 +1,7 @@
+# Vendored by AgentKit and tested there: exempt from this project's lint and format rules.
+# ruff: noqa
+# flake8: noqa
+# fmt: off
 """Read the few ecosystem.yaml keys the feature engine needs (stdlib only, fails closed)."""
 
 from __future__ import annotations

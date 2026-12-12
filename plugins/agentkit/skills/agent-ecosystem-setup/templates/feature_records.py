@@ -1,3 +1,7 @@
+# Vendored by AgentKit and tested there: exempt from this project's lint and format rules.
+# ruff: noqa
+# flake8: noqa
+# fmt: off
 """Records people and AgentKit Console read: task files, events, discussion threads."""
 
 from __future__ import annotations

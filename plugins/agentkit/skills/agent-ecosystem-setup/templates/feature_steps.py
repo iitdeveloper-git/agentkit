@@ -1,3 +1,7 @@
+# Vendored by AgentKit and tested there: exempt from this project's lint and format rules.
+# ruff: noqa
+# flake8: noqa
+# fmt: off
 """Step order, result validation and job claims for the feature engine."""
 
 from __future__ import annotations

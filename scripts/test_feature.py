@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import concurrent.futures
+import http.server
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -59,6 +61,7 @@ class Repo(unittest.TestCase):
         for src in TEMPLATES.glob("feature_*.py"):
             shutil.copy(src, agents / src.name)
         shutil.copy(TEMPLATES / "telemetry_outbox.py", agents / "telemetry_outbox.py")
+        shutil.copy(TEMPLATES / "console_inbox.py", agents / "console_inbox.py")
         for src, dst in (("feature.py", "feature"), ("log_event.py", "log-event")):
             if (TEMPLATES / src).exists():
                 shutil.copy(TEMPLATES / src, agents / dst)
@@ -678,6 +681,204 @@ class Finish(Repo):
         self.assertEqual([j["role"] for j in self.jobs()], ["manager"])
 
 
+class FakeConsole:
+    """A local stand-in for the Console's inbox endpoints; records every request."""
+
+    def __init__(self) -> None:
+        self.items: dict[str, dict] = {}
+        self.requests: list[tuple[str, str]] = []
+        self.posts: list[tuple[str, str, str, str]] = []  # inbox id, status, role, note
+        self.fail_status = False
+        self.conflicts: set[str] = set()
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def reply(self, code: int, body: dict) -> None:
+                data = json.dumps(body).encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                outer.requests.append(("GET", self.path))
+                want = self.path.partition("status=")[2] or ""
+                items = sorted((i for i in outer.items.values() if not want or i["status"] == want),
+                               key=lambda i: i["created_at"], reverse=True)  # newest first, like the Console
+                self.reply(200, {"items": items})
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
+                outer.requests.append(("POST", self.path))
+                parts = self.path.strip("/").split("/")  # api v1 inbox <id> claim|status
+                item = outer.items.get(parts[3])
+                if item is None:
+                    return self.reply(404, {})
+                if parts[4] == "claim":
+                    if item["inbox_id"] in outer.conflicts or item["status"] != "queued":
+                        return self.reply(409, {"detail": "already claimed"})
+                    item["status"] = "in_progress"
+                    return self.reply(200, {"item": item})
+                if outer.fail_status:
+                    return self.reply(500, {})
+                outer.posts.append((parts[3], body["status"], body.get("role", ""), body.get("note", "")))
+                item["status"] = body["status"]
+                self.reply(200, {"item": item})
+
+            def log_message(self, *a):
+                pass
+
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def add(self, inbox_id: str, text: str, created: str, status: str = "queued") -> None:
+        self.items[inbox_id] = {"inbox_id": inbox_id, "title": text[:20], "requirement": text,
+                                "status": status, "created_at": created}
+
+    def stop(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class InboxLink(Repo):
+    def setUp(self) -> None:
+        super().setUp()
+        self.console = FakeConsole()
+        self.addCleanup(self.console.stop)
+        self.env.update(AGENTKIT_CONSOLE_URL=self.console.url, AGENTKIT_INGEST_TOKEN="tok")
+        self.console.add("i-new", "Newer request", "2026-12-13T10:00:00Z")
+        self.console.add("i-old", "Delivery reports by email", "2026-12-12T10:00:00Z")
+
+    def set_state(self, **changes) -> None:
+        path = self.root / ".agentkit" / "features" / "FEAT-001.json"
+        state = json.loads(path.read_text())
+        state.update(changes)
+        path.write_text(json.dumps(state))
+
+    def last_post(self) -> tuple[str, str, str, str]:
+        return self.console.posts[-1]
+
+    def features(self) -> list[Path]:
+        d = self.root / ".agentkit" / "features"
+        return sorted(d.glob("FEAT-*.json")) if d.exists() else []
+
+    # --- starting from the inbox
+    def test_new_from_inbox_claims_the_oldest_and_uses_its_text(self) -> None:
+        self.assertEqual(self.cli("new", "--from-inbox").strip(), "FEAT-001")
+        st = self.state()
+        self.assertEqual((st["request"], st["inbox_id"], st["posted"]), ("Delivery reports by email", "i-old", "in_progress"))
+        self.assertEqual(self.console.items["i-old"]["status"], "in_progress")
+        self.assertEqual(self.console.items["i-new"]["status"], "queued")
+
+    def test_new_from_a_named_item(self) -> None:
+        self.cli("new", "--from-inbox", "i-new")
+        self.assertEqual(self.state()["request"], "Newer request")
+
+    def test_nothing_queued_is_reported_and_creates_nothing(self) -> None:
+        self.console.items.clear()
+        res = self.run_cli("new", "--from-inbox")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("no queued", res.stdout.lower())
+        self.assertEqual(self.features(), [])
+
+    def test_claim_refused_creates_no_feature(self) -> None:
+        self.console.conflicts.add("i-old")
+        res = self.run_cli("new", "--from-inbox", "i-old")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.features(), [])
+
+    def test_console_not_configured_is_an_error_not_an_empty_feature(self) -> None:
+        self.env.pop("AGENTKIT_CONSOLE_URL")
+        res = self.run_cli("new", "--from-inbox")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("AGENTKIT_CONSOLE_URL", res.stderr)
+        self.assertEqual(self.features(), [])
+
+    def test_request_text_and_from_inbox_cannot_be_mixed(self) -> None:
+        self.assertNotEqual(self.run_cli("new", "something", "--from-inbox").returncode, 0)
+        self.assertEqual(self.features(), [])
+
+    def test_plain_new_still_works_and_never_touches_the_console(self) -> None:
+        self.assertEqual(self.cli("new", "Plain request").strip(), "FEAT-001")
+        self.cli("status")
+        self.assertEqual(self.console.requests, [])
+        self.assertNotIn("inbox_id", self.state())
+
+    # --- reporting back
+    def test_questions_post_needs_info_then_answer_posts_in_progress(self) -> None:
+        self.cli("new", "--from-inbox")
+        self.ok(self.jobs()[0], {**INTAKE, "questions": ["Which carriers?"]})
+        self.assertEqual(self.last_post()[:3], ("i-old", "needs_info", "product-manager"))
+        self.assertIn("Which carriers?", self.last_post()[3])
+        self.cli("answer", "FEAT-001", "DHL only")
+        self.assertEqual(self.last_post()[:2], ("i-old", "in_progress"))
+        self.assertEqual(self.state()["posted"], "in_progress")
+
+    def test_refusal_posts_rejected_with_reason_and_alternative(self) -> None:
+        self.cli("new", "--from-inbox")
+        self.ok(self.jobs()[0], INTAKE)
+        for j in self.jobs():
+            self.ok(j, RESEARCH)
+        self.ok(self.jobs()[0], {"verdict": "REJECT", "rice": {"r": 1, "i": 1, "c": 1, "e": 1},
+                                 "reason": "not for this product", "alternative": "use a webhook"})
+        self.assertEqual(self.last_post()[:3], ("i-old", "rejected", "product-manager"))
+        self.assertIn("not for this product", self.last_post()[3])
+        self.assertIn("use a webhook", self.last_post()[3])
+
+    def test_done_and_stopped_map_as_planned(self) -> None:
+        self.cli("new", "--from-inbox")
+        self.set_state(status="done", note="")
+        self.cli("status")
+        self.assertEqual(self.last_post()[1], "done")
+        self.set_state(status="stopped", note="TASK-001 failed 3 times")
+        self.cli("status")
+        self.assertEqual(self.last_post()[1], "needs_info")
+        self.assertTrue(self.last_post()[3].startswith("stopped:"))
+
+    def test_same_status_is_never_posted_twice(self) -> None:
+        self.cli("new", "--from-inbox")
+        self.set_state(status="done")
+        self.cli("status")
+        self.cli("status")
+        self.assertEqual([p[1] for p in self.console.posts], ["done"])
+
+    def test_console_down_does_not_fail_the_command_and_is_retried_later(self) -> None:
+        self.cli("new", "--from-inbox")
+        self.console.fail_status = True
+        res = self.submit(self.jobs()[0], {**INTAKE, "questions": ["Which carriers?"]})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("warning", res.stderr.lower())
+        self.assertEqual((self.console.posts, self.state()["posted"]), ([], "in_progress"))
+        self.console.fail_status = False
+        self.cli("status")
+        self.cli("status")
+        self.assertEqual([p[1] for p in self.console.posts], ["needs_info"])
+
+    def test_note_is_trimmed_and_redacted(self) -> None:
+        self.cli("new", "--from-inbox")
+        self.set_state(status="stopped", note="token=abcdef0123456789 " + "x" * 900)
+        self.cli("status")
+        note = self.last_post()[3]
+        self.assertLessEqual(len(note), 500)
+        self.assertNotIn("abcdef0123456789", note)
+
+    def test_unconfigured_console_is_silent_for_an_inbox_feature(self) -> None:
+        self.cli("new", "--from-inbox")
+        self.env.pop("AGENTKIT_CONSOLE_URL")
+        self.set_state(status="done")
+        before = len(self.console.requests)
+        res = self.run_cli("status")
+        self.assertEqual((res.returncode, res.stderr), (0, ""))
+        self.assertEqual(len(self.console.requests), before)
+
+    def test_a_failed_command_posts_nothing(self) -> None:
+        self.cli("new", "--from-inbox")
+        before = list(self.console.posts)
+        self.assertNotEqual(self.run_cli("answer", "FEAT-001", "not asked").returncode, 0)
+        self.assertEqual(self.console.posts, before)
+
+
 class Scaffold(Repo):
     def scaffold(self, project: Path) -> str:
         self.git("init", "-q", "-b", "main", cwd=project)
@@ -712,6 +913,21 @@ class Scaffold(Repo):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertTrue((project / "logs" / "mistakes.jsonl").is_file())
         self.assertTrue((project / ".agentkit" / "state.db").is_file())
+        self.assertFalse(list(project.rglob("__pycache__")))
+
+    def test_scaffold_installs_the_inbox_link(self) -> None:
+        project = self.project()
+        self.scaffold(project)
+        for name in ("feature_inbox.py", "console_inbox.py"):
+            self.assertTrue((project / "scripts" / "agents" / name).is_file(), name)
+        console = FakeConsole()
+        self.addCleanup(console.stop)
+        console.add("i-1", "Export to CSV", "2026-12-12T10:00:00Z")
+        env = {**self.env, "AGENTKIT_CONSOLE_URL": console.url, "AGENTKIT_INGEST_TOKEN": "tok"}
+        res = subprocess.run([str(project / "scripts" / "agents" / "feature"), "new", "--from-inbox"], cwd=project,
+                             env=env, capture_output=True, text=True)
+        self.assertEqual((res.returncode, res.stdout.strip()), (0, "FEAT-001"), res.stderr)
+        self.assertEqual(console.items["i-1"]["status"], "in_progress")
         self.assertFalse(list(project.rglob("__pycache__")))
 
     def test_scaffold_skips_the_whole_engine_on_a_clash(self) -> None:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import fnmatch
+import json
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -73,3 +75,106 @@ def run_gate(worktree: Path, cfg: Config) -> GateResult:
         lines.append(f"{name}: exit {code}" + (f"\n{out.strip()}" if code else ""))
         ok = ok and code == 0
     return GateResult(ok=ok, commit=commit, output="\n".join(lines), tested=bool(cfg.test_cmd))
+
+
+class MergeBlocked(Exception):
+    """The merge cannot happen yet; it is retried later."""
+
+
+def uses_pull_requests(cfg: Config) -> bool:
+    return cfg.hosting == "github" and cfg.has_ci
+
+
+def integration_ref(root: Path, cfg: Config) -> str:
+    remote = f"origin/{cfg.integration_branch}"
+    if uses_pull_requests(cfg) and git(root, "rev-parse", "--verify", "--quiet", remote, check=False).returncode == 0:
+        return remote
+    return cfg.integration_branch
+
+
+def may_auto_merge(cfg: Config, risk: str, changed_files: list[str]) -> bool:
+    for path in (f.lower() for f in changed_files):
+        for guarded in (g.lower() for g in cfg.enforcement_paths):
+            if path == guarded or (guarded.endswith("/") and path.startswith(guarded)):
+                return False
+        if any(fnmatch.fnmatch(path, pattern.lower().replace("**/", "*")) for pattern in cfg.protected_paths):
+            return False
+    if not cfg.test_cmd or cfg.level == "A":
+        return False
+    return cfg.mode == "release-approval" or risk == "Low"
+
+
+def changed_files(worktree: Path, base: str) -> list[str]:
+    return git(worktree, "diff", "--name-only", "--no-renames", f"{base}...HEAD").stdout.splitlines()
+
+
+def is_ancestor(cwd: Path, old: str, new: str) -> bool:
+    return git(cwd, "merge-base", "--is-ancestor", old, new, check=False).returncode == 0
+
+
+def merge_base_into_task(worktree: Path, base: str) -> str:
+    """Bring the task branch up to date. Returns the conflict text, or '' when clean."""
+    res = git(worktree, "merge", "--no-edit", base, check=False)
+    if res.returncode == 0:
+        return ""
+    files = git(worktree, "diff", "--name-only", "--diff-filter=U", check=False).stdout.split()
+    git(worktree, "merge", "--abort", check=False)
+    return f"merge conflict with {base} in {', '.join(files) or res.stderr.strip()[:200]}"
+
+
+def _checkout_of(root: Path, branch: str) -> Path | None:
+    current = None
+    for line in git(root, "worktree", "list", "--porcelain").stdout.splitlines():
+        if line.startswith("worktree "):
+            current = Path(line[len("worktree "):])
+        elif line == f"branch refs/heads/{branch}":
+            return current
+    return None
+
+
+def merge_local(root: Path, branch: str, commit: str, integration: str) -> None:
+    """Fast-forward the integration branch; never overwrites uncommitted work."""
+    checkout = _checkout_of(root, integration)
+    if checkout:
+        res = git(checkout, "merge", "--ff-only", commit, check=False)
+        if res.returncode != 0:
+            raise MergeBlocked(f"commit or move your own changes in {checkout}: {res.stderr.strip()[:300]}")
+        return
+    old = git(root, "rev-parse", f"refs/heads/{integration}").stdout.strip()
+    git(root, "update-ref", "-m", f"feature: merge {branch}", f"refs/heads/{integration}", commit, old)
+
+
+def _gh(worktree: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(["gh", *args], cwd=worktree, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise MergeBlocked(f"cannot run gh: {exc}") from exc
+
+
+def merge_pull_request(worktree: Path, branch: str, commit: str, integration: str, title: str) -> str:
+    """Returns 'merged' or 'failed'; raises MergeBlocked while checks are pending."""
+    view = _gh(worktree, "pr", "view", branch, "--json", "state,statusCheckRollup")
+    if view.returncode != 0:
+        git(worktree, "push", "origin", branch)
+        made = _gh(worktree, "pr", "create", "--base", integration, "--head", branch, "--title", title,
+                   "--body", "Opened by the feature engine after its gate, review and test passed.")
+        if made.returncode != 0:
+            raise MergeBlocked(f"could not open the pull request: {made.stderr.strip()[:300]}")
+        raise MergeBlocked("pull request opened; waiting for its checks")
+    git(worktree, "push", "origin", branch)
+    data = json.loads(view.stdout)
+    if data.get("state") == "MERGED":
+        return "merged"
+    if data.get("state") != "OPEN":
+        raise MergeBlocked(f"the pull request is {data.get('state')}; reopen it or merge by hand")
+    checks = data.get("statusCheckRollup") or []
+    results = [c.get("conclusion") or c.get("state") or "" for c in checks]
+    if any(r in ("FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR") for r in results):
+        return "failed"
+    if not results or not all(r in ("SUCCESS", "NEUTRAL", "SKIPPED") for r in results):
+        raise MergeBlocked("waiting for the pull request checks")
+    done = _gh(worktree, "pr", "merge", branch, "--merge", "--match-head-commit", commit)
+    if done.returncode != 0:
+        raise MergeBlocked(f"could not merge the pull request: {done.stderr.strip()[:300]}")
+    git(worktree, "fetch", "origin", integration)
+    return "merged"

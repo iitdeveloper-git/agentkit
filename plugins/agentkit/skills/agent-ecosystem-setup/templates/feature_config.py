@@ -17,6 +17,8 @@ ENFORCEMENT_PATHS = (
     "scripts/agents/", ".git/hooks/", ".agents/hooks.json", ".claude/settings.json",
     ".github/workflows/", ".github/CODEOWNERS", "AGENTS.md", "ecosystem.yaml",
 )
+# Files that look like secrets always wait for the owner.
+PROTECTED_PATHS = (".env", ".env.*", "*/.env", "*/.env.*", "secrets/*", "*/secrets/*", "*.pem", "*.key")
 
 
 @dataclass(frozen=True)
@@ -34,6 +36,7 @@ class Config:
     has_ci: bool
     hosting: str
     enforcement_paths: tuple[str, ...]
+    protected_paths: tuple[str, ...]
 
 
 def _strip_comment(line: str) -> str:
@@ -150,6 +153,7 @@ def load_config(root: Path) -> Config:
     roles = frozenset(enabled if isinstance(enabled, list) else OPTIONAL_ROLES) | frozenset(CORE_ROLES)
     ci = caps.get("ci")
     extra = guardrails.get("enforcement_paths")
+    secrets = guardrails.get("protected_paths")
 
     return Config(
         integration_branch=str(project.get("integration_branch") or "dev"),
@@ -165,4 +169,5 @@ def load_config(root: Path) -> Config:
         has_ci=isinstance(ci, dict) and ci.get("state") == "present",
         hosting=str(hosting.get("provider") or "none"),
         enforcement_paths=tuple(dict.fromkeys([*ENFORCEMENT_PATHS, *(extra if isinstance(extra, list) else [])])),
+        protected_paths=tuple(dict.fromkeys([*PROTECTED_PATHS, *(secrets if isinstance(secrets, list) else [])])),
     )

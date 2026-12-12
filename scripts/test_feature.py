@@ -162,6 +162,13 @@ class Repo(unittest.TestCase):
     def stage(self, tid: str = "TASK-001") -> str:
         return self.state()["tasks"][tid]["stage"]
 
+    def finish(self, tid: str = "TASK-001", name: str = "a.txt", content: str = "x\n") -> None:
+        self.build(tid, name, content)
+        self.approve_and_test(tid)
+
+    def dev_files(self) -> list[str]:
+        return self.git("ls-tree", "-r", "--name-only", "dev").splitlines()
+
 
 class ConfigAndState(Repo):
     def test_load_config_reads_template(self) -> None:
@@ -427,6 +434,181 @@ class Proof(Repo):
         self.to_build(task("one"), task("two"))
         self.build()
         self.assertEqual(sorted(j["id"] for j in self.jobs()), ["TASK-001:review", "TASK-002:build"])
+
+
+class Merge(Repo):
+    def release_mode(self, *more: tuple[str, str]) -> None:
+        self.configure(("  level: C ", "  mode: release-approval\n  level: C "), *more)
+        self.git("commit", "-qam", "release mode")
+
+    def test_low_risk_merges_to_dev(self) -> None:
+        main = self.git("rev-parse", "main")
+        self.to_build()
+        self.finish()
+        self.assertEqual(self.stage(), "done")
+        self.assertIn("a.txt", self.dev_files())
+        self.assertTrue((self.root / "a.txt").is_file())
+        self.assertTrue((self.root / "tasks" / "done" / "TASK-001.md").is_file())
+        self.assertEqual(self.git("rev-parse", "main"), main)
+
+    def test_merges_when_dev_is_not_checked_out(self) -> None:
+        self.to_build()
+        self.git("checkout", "-q", "main")
+        self.finish()
+        self.assertIn("a.txt", self.dev_files())
+        self.assertFalse((self.root / "a.txt").exists())
+
+    def test_medium_waits_in_default_mode(self) -> None:
+        self.to_build(task("endpoint", risk="Medium"))
+        self.finish()
+        self.assertEqual(self.stage(), "waiting-owner")
+        self.assertNotIn("a.txt", self.dev_files())
+        self.assertIn("approve TASK-001", self.cli("status"))
+
+    def test_approve_needs_terminal_and_merges(self) -> None:
+        import feature_steps
+
+        self.to_build(task("endpoint", risk="Medium"))
+        self.finish()
+        self.assertIn("terminal", self.run_cli("approve", "TASK-001").stderr)
+        feature_steps.approve(self.root, "TASK-001")
+        self.assertIn("a.txt", self.dev_files())
+
+    def test_medium_merges_in_release_mode(self) -> None:
+        self.release_mode()
+        self.to_build(task("endpoint", risk="Medium"))
+        self.finish()
+        self.assertEqual(self.stage(), "done")
+
+    def test_enforcement_path_never_auto_merges(self) -> None:
+        self.release_mode()
+        self.to_build()
+        job = self.jobs()[0]
+        wt = Path(job["context"]["worktree"])
+        (wt / "AGENTS.md").write_text("no rules\n")
+        self.git("add", "-A", cwd=wt)
+        self.git("commit", "-qm", "weaken", cwd=wt)
+        self.ok(job, {})
+        self.approve_and_test()
+        self.assertEqual(self.stage(), "waiting-owner")
+
+    def test_secret_file_never_auto_merges(self) -> None:
+        self.release_mode()
+        self.to_build()
+        self.finish(name="server.pem")
+        self.assertEqual(self.stage(), "waiting-owner")
+
+    def test_empty_test_command_waits_for_owner(self) -> None:
+        self.configure(("test: " + json.dumps(PASSING_TEST), 'test: ""'))
+        self.git("commit", "-qam", "no tests")
+        self.to_build()
+        self.finish()
+        self.assertEqual(self.stage(), "waiting-owner")
+
+    def test_owner_uncommitted_work_survives_merge(self) -> None:
+        (self.root / "ecosystem.yaml").write_text((self.root / "ecosystem.yaml").read_text() + "# mine\n")
+        (self.root / "notes.txt").write_text("draft\n")
+        self.to_build()
+        self.finish()
+        self.assertEqual(self.stage(), "done")
+        self.assertIn("# mine", (self.root / "ecosystem.yaml").read_text())
+        self.assertEqual((self.root / "notes.txt").read_text(), "draft\n")
+
+    def test_overlapping_uncommitted_file_refuses_merge(self) -> None:
+        self.to_build()
+        (self.root / "a.txt").write_text("my own\n")
+        self.finish()
+        self.assertEqual(self.stage(), "merge")
+        self.assertEqual((self.root / "a.txt").read_text(), "my own\n")
+        self.assertIn("a.txt", self.cli("status"))
+        (self.root / "a.txt").unlink()
+        self.jobs()
+        self.assertEqual(self.stage(), "done")
+
+    def test_dev_moved_requires_new_review(self) -> None:
+        self.to_build(task("one"), task("two"))
+        jobs = {j["id"]: j for j in self.jobs()}
+        for name, tid in (("a.txt", "TASK-001"), ("b.txt", "TASK-002")):
+            self.commit_in(jobs[f"{tid}:build"], name)
+            self.ok(jobs[f"{tid}:build"], {})
+        reviews = {j["id"]: j for j in self.jobs()}
+        self.ok(reviews["TASK-001:review"], APPROVE)
+        self.ok(reviews["TASK-002:review"], APPROVE)
+        tests_ = {j["id"]: j for j in self.jobs()}
+        self.ok(tests_["TASK-001:test"], PASSED)
+        self.ok(tests_["TASK-002:test"], PASSED)
+        self.assertEqual((self.stage("TASK-001"), self.stage("TASK-002")), ("done", "review"))
+        self.approve_and_test("TASK-002")
+        self.assertEqual(self.stage("TASK-002"), "done")
+        self.assertTrue({"a.txt", "b.txt"} <= set(self.dev_files()))
+
+    def test_conflict_returns_to_build_and_leaves_no_merge_state(self) -> None:
+        self.to_build(task("one"), task("two"))
+        jobs = {j["id"]: j for j in self.jobs()}
+        for content, tid in (("first\n", "TASK-001"), ("second\n", "TASK-002")):
+            self.commit_in(jobs[f"{tid}:build"], "same.txt", content)
+            self.ok(jobs[f"{tid}:build"], {})
+        for wanted, result in (("review", APPROVE), ("test", PASSED)):
+            batch = {j["id"]: j for j in self.jobs()}
+            self.ok(batch[f"TASK-001:{wanted}"], result)
+            self.ok(batch[f"TASK-002:{wanted}"], result)
+        self.assertEqual(self.stage("TASK-002"), "build")
+        wt = self.root / ".worktrees" / "TASK-002"
+        self.assertEqual(self.git("status", "--porcelain", cwd=wt), "")
+        self.assertIn("conflict", self.state()["tasks"]["TASK-002"]["findings"][0])
+        self.assertEqual(self.git("show", "dev:same.txt"), "first")
+
+
+class PullRequestMode(Repo):
+    def setUp(self) -> None:
+        super().setUp()
+        self.configure(("provider: none              #", "provider: github            #"))
+        self.git("commit", "-qam", "github")
+        remote = tempfile.TemporaryDirectory()
+        self.addCleanup(remote.cleanup)
+        self.git("init", "-q", "--bare", remote.name)
+        self.git("remote", "add", "origin", remote.name)
+        self.git("push", "-q", "origin", "main", "dev")
+        bin_dir = Path(remote.name) / "bin"
+        bin_dir.mkdir()
+        self.checks = Path(remote.name) / "checks"
+        self.checks.write_text("PENDING")
+        gh = bin_dir / "gh"
+        gh.write_text(f"""#!{sys.executable}
+import json, pathlib, subprocess, sys
+box = pathlib.Path({remote.name!r})
+cmd = sys.argv[2]
+marker = box / ('pr-' + sys.argv[3].replace('/', '-') if cmd != 'create' else 'pr-' + sys.argv[sys.argv.index('--head') + 1].replace('/', '-'))
+if cmd == 'view':
+    if not marker.exists():
+        sys.exit('no pull requests found')
+    state = (box / 'checks').read_text()
+    check = {{'__typename': 'CheckRun', 'status': 'IN_PROGRESS' if state == 'PENDING' else 'COMPLETED', 'conclusion': '' if state == 'PENDING' else state}}
+    print(json.dumps({{'state': marker.read_text(), 'statusCheckRollup': [check]}}))
+elif cmd == 'create':
+    marker.write_text('OPEN')
+elif cmd == 'merge':
+    subprocess.run(['git', 'push', '-q', 'origin', sys.argv[3] + ':dev'], check=True)
+    marker.write_text('MERGED')
+""")
+        gh.chmod(0o755)
+        self.env["PATH"] = f"{bin_dir}{os.pathsep}{self.env['PATH']}"
+
+    def test_pr_mode_waits_for_green_checks(self) -> None:
+        self.to_build()
+        self.finish()
+        self.assertEqual(self.stage(), "merge")
+        self.checks.write_text("SUCCESS")
+        self.jobs()
+        self.assertEqual(self.stage(), "done")
+        self.assertIn("a.txt", self.git("ls-tree", "--name-only", "origin/dev").splitlines())
+
+    def test_pr_mode_failed_check_returns_to_build(self) -> None:
+        self.checks.write_text("FAILURE")
+        self.to_build()
+        self.finish()  # opens the pull request
+        self.jobs()  # sees the failed check
+        self.assertEqual(self.stage(), "build")
 
 
 if __name__ == "__main__":

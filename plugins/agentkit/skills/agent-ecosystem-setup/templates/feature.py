@@ -35,6 +35,8 @@ def cmd_status(root: Path, args: argparse.Namespace) -> None:
             print(f"          {state['note']}")
         for tid, task in state["tasks"].items():
             print(f"          {tid}  {task['stage']:<13} {task['risk']:<6} {task['title'][:60]}")
+            if task.get("note"):
+                print(f"                    {task['note']}")
 
 
 def cmd_next(root: Path, args: argparse.Namespace) -> None:
@@ -52,6 +54,11 @@ def cmd_submit(root: Path, args: argparse.Namespace) -> None:
 
 def cmd_answer(root: Path, args: argparse.Namespace) -> None:
     steps.answer(root, args.feature, args.text)
+
+
+def cmd_approve(root: Path, args: argparse.Namespace) -> None:
+    require_terminal("approve")
+    steps.approve(root, args.task)
 
 
 def cmd_override(root: Path, args: argparse.Namespace) -> None:
@@ -76,6 +83,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("feature")
     p.add_argument("text")
     p.set_defaults(func=cmd_answer)
+    p = sub.add_parser("approve", help="owner: allow one task to merge")
+    p.add_argument("task")
+    p.set_defaults(func=cmd_approve)
     p = sub.add_parser("override", help="owner: overrule a refusal")
     p.add_argument("feature")
     p.add_argument("verdict", choices=["build"])

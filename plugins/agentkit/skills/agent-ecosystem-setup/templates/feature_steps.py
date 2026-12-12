@@ -164,6 +164,12 @@ def check_claim(state: dict, job_id: str, claim: str) -> None:
         raise Rejected(f"{job_id}: this claim is not current; ask for the job again with 'feature next'")
 
 
+def spec_path(root: Path, state: dict) -> str:
+    """Absolute: the spec is in the main checkout and is not on the task branch."""
+    spec = state["results"].get("design.architect", {}).get("spec_path")
+    return str(root / spec) if spec else ""
+
+
 def build_jobs(root: Path, cfg: Config, state: dict, free_builders: int) -> list[dict]:
     jobs = []
     for tid, task in state["tasks"].items():
@@ -173,8 +179,9 @@ def build_jobs(root: Path, cfg: Config, state: dict, free_builders: int) -> list
         if any(state["tasks"][d]["stage"] != "done" for d in task["depends_on"]):
             continue
         records.move_task(root, tid, "in-progress")
-        worktree = fg.ensure_worktree(root, tid, cfg.integration_branch)
-        context = {"task": task, "feature": state["id"], "request": state["request"], "worktree": str(worktree)}
+        worktree = fg.ensure_worktree(root, tid, fg.integration_ref(root, cfg))
+        context = {"task": task, "feature": state["id"], "request": state["request"], "worktree": str(worktree),
+                   "spec": spec_path(root, state)}
         jobs.append(make_job(root, state, job_id, "build", "builder", {}, context))
     return jobs
 
@@ -204,7 +211,7 @@ def check_jobs(root: Path, state: dict) -> list[dict]:
             schema = ({"verdict": " | ".join(TEST_VERDICTS), "evidence": "what you tried and saw"} if name == "test"
                       else {"verdict": " | ".join(REVIEW_VERDICTS), "findings": "list; required for changes_requested"})
             context = {"task": task, "feature": state["id"], "commit": task["commit"],
-                       "worktree": str(fg.worktree_path(root, tid))}
+                       "worktree": str(fg.worktree_path(root, tid)), "spec": spec_path(root, state)}
             jobs.append(make_job(root, state, job_id, name, role, schema, context))
     return jobs
 
@@ -231,6 +238,10 @@ def feature_jobs(root: Path, cfg: Config, state: dict, free_builders: int) -> li
 def ready_jobs(root: Path) -> list[dict]:
     cfg = load_config(root)
     jobs: list[dict] = []
+    for state in fs.all_features(root):
+        for tid, task in state["tasks"].items():
+            if state["status"] == "running" and task["stage"] == "merge":
+                try_merge(root, cfg, tid)
     with fs.locked(root):
         states = fs.all_features(root)
         building = sum(1 for s in states for job_id in s["claims"] if job_id.endswith(":build") and claimed(s, job_id))
@@ -302,7 +313,7 @@ def submit_build(root: Path, cfg: Config, job_id: str, claim: str) -> None:
     leftover = fg.dirty(worktree)
     if leftover:
         raise Rejected(f"commit or ignore these files in {worktree} first:\n{leftover}")
-    if fg.head(worktree) == previous or not fg.commits_ahead(worktree, cfg.integration_branch):
+    if fg.head(worktree) == previous or not fg.commits_ahead(worktree, fg.integration_ref(root, cfg)):
         raise Rejected(f"{tid} has no new commit in {worktree}")
     gate = fg.run_gate(worktree, cfg)  # outside the lock: it can take minutes
     with fs.locked(root):
@@ -355,6 +366,88 @@ def submit_check(root: Path, cfg: Config, job_id: str, claim: str, result: objec
     event = "test_run" if name == "test" else "review_verdict"
     records.log(root, role, tid, event, result["verdict"], "; ".join(notes) or result["verdict"])
     records.discuss(root, tid, role, f"{result['verdict']} at {task['commit'][:9]}: {'; '.join(notes)}")
+    if task["stage"] == "merge":
+        try_merge(root, cfg, tid)
+
+
+def _merge_step(root: Path, cfg: Config, state: dict, tid: str) -> None:
+    """One attempt to merge a task that passed gate, review and test. Updates `state`."""
+    task = state["tasks"][tid]
+    worktree = fg.worktree_path(root, tid)
+    if fg.head(worktree) != task["commit"] or fg.dirty(worktree, untracked=False):
+        task.update(stage="build", verdicts={})
+        records.move_task(root, tid, "in-progress")
+        return
+    if fg.uses_pull_requests(cfg):
+        fg.git(root, "fetch", "origin", cfg.integration_branch)
+    base = fg.integration_ref(root, cfg)
+    if not fg.is_ancestor(worktree, base, "HEAD"):
+        conflict = fg.merge_base_into_task(worktree, base)
+        gate = None if conflict else fg.run_gate(worktree, cfg)
+        if conflict or not gate.ok:
+            _fail(root, cfg, state, tid, [conflict or gate.output])
+        else:
+            task.update(stage="review", commit=gate.commit, verdicts={}, gate=gate.output)
+            records.move_task(root, tid, "review")
+            records.discuss(root, tid, "manager", f"{base} moved; review and test again")
+        return
+    approved = task.get("approved") == task["commit"]
+    if not approved and not fg.may_auto_merge(cfg, task["risk"], fg.changed_files(worktree, base)):
+        task.update(stage="waiting-owner", note=f"owner approval needed: run 'feature approve {tid}'")
+        records.move_task(root, tid, "waiting-owner")
+        return
+    branch = f"task/{tid}"
+    if fg.uses_pull_requests(cfg):
+        outcome = fg.merge_pull_request(worktree, branch, task["commit"], cfg.integration_branch,
+                                        f"{tid}: {task['title']}")
+        if outcome == "failed":
+            _fail(root, cfg, state, tid, ["the pull request checks failed"])
+            return
+    else:
+        fg.merge_local(root, branch, task["commit"], cfg.integration_branch)
+    task.update(stage="done", note="")
+    records.move_task(root, tid, "done")
+    records.log(root, "manager", tid, "merged", summary=f"merged into {cfg.integration_branch}")
+    records.discuss(root, tid, "manager", f"merged {task['commit'][:9]} into {cfg.integration_branch}")
+    if all(t["stage"] == "done" for t in state["tasks"].values()):
+        state["stage"] = "docs"
+
+
+def try_merge(root: Path, cfg: Config, tid: str) -> None:
+    """Merges run one at a time. A blocked merge leaves a note and is retried by `next`."""
+    with fs.locked(root, "merge", stale_seconds=2 * fg.GATE_TIMEOUT, wait=fg.GATE_TIMEOUT):
+        state = find_task(root, tid)
+        task = state["tasks"][tid]
+        if state["status"] != "running" or task["stage"] != "merge":
+            return
+        try:
+            _merge_step(root, cfg, state, tid)
+        except (fg.MergeBlocked, fs.StateError) as exc:
+            task["note"] = str(exc)
+        with fs.locked(root):
+            latest = fs.load_feature(root, state["id"])
+            latest["tasks"][tid] = state["tasks"][tid]
+            latest["claims"] = {j: c for j, c in latest["claims"].items() if not j.startswith(f"{tid}:")}
+            if state["status"] != "running":
+                latest.update(status=state["status"], note=state["note"])
+            if all(t["stage"] == "done" for t in latest["tasks"].values()) and latest["stage"] == "build":
+                latest["stage"] = "docs"
+            fs.save_feature(root, latest)
+
+
+def approve(root: Path, tid: str) -> None:
+    """Owner approval of one commit. The CLI only allows this from a terminal."""
+    cfg = load_config(root)
+    with fs.locked(root):
+        state = find_task(root, tid)
+        task = state["tasks"][tid]
+        if state["status"] != "running" or task["stage"] != "waiting-owner":
+            raise Rejected(f"{tid} is not waiting for approval")
+        task.update(stage="merge", approved=task["commit"], note="")
+        fs.save_feature(root, state)
+    records.log(root, "owner", tid, "approved", summary="owner approved the merge")
+    records.discuss(root, tid, "owner", f"approved {task['commit'][:9]}")
+    try_merge(root, cfg, tid)
 
 
 def submit(root: Path, job_id: str, claim: str, result: object) -> None:

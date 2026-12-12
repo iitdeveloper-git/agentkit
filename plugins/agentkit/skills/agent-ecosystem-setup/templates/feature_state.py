@@ -1,3 +1,7 @@
+# Vendored by AgentKit and tested there: exempt from this project's lint and format rules.
+# ruff: noqa
+# flake8: noqa
+# fmt: off
 """Feature state files, locking and main-checkout resolution."""
 
 from __future__ import annotations

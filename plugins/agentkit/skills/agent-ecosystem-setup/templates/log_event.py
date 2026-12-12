@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# Vendored by AgentKit and tested there: exempt from this project's lint and format rules.
+# ruff: noqa
+# flake8: noqa
+# fmt: off
 """Reference AgentKit Layer-1 event logger with attribution, WAL outbox, and debounced dashboard."""
 
 from __future__ import annotations

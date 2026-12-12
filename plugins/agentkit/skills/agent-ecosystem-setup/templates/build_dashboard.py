@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# Vendored by AgentKit and tested there: exempt from this project's lint and format rules.
+# ruff: noqa
+# flake8: noqa
+# fmt: off
 """Reference self-contained local HTML dashboard builder (<1s @ 10k events)."""
 
 from __future__ import annotations

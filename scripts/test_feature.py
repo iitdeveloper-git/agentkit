@@ -847,5 +847,24 @@ class ReviewFindings(Repo):
         self.assertIn("TASK-006", self.state()["tasks"])
 
 
+class HostProjectLint(unittest.TestCase):
+    """The scripts are copied into other people's repos and must not break their lint checks."""
+
+    shipped = sorted(TEMPLATES.glob("*.py"))
+
+    def test_every_shipped_script_opts_out(self) -> None:
+        for path in self.shipped:
+            head = path.read_text(encoding="utf-8").splitlines()[:8]
+            for marker in ("# ruff: noqa", "# flake8: noqa", "# fmt: off"):
+                self.assertIn(marker, head, path.name)
+
+    @unittest.skipUnless(shutil.which("ruff"), "ruff is not installed")
+    def test_strict_ruff_passes(self) -> None:
+        files = [str(p) for p in self.shipped]
+        for args in (["check", "--select", "ALL", "--ignore", "PGH004"], ["format", "--check", "--line-length", "60"]):
+            res = subprocess.run(["ruff", *args, "--isolated", "--no-cache", *files], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout[-2000:] + res.stderr[-500:])
+
+
 if __name__ == "__main__":
     unittest.main()

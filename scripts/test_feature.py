@@ -28,6 +28,11 @@ BUILD_IT = {"verdict": "BUILD", "rice": {"r": 5, "i": 2, "c": 0.8, "e": 2}, "rea
 DESIGN = {"spec_path": "docs/spec.md", "premortem": "could be slow"}
 
 
+APPROVE = {"verdict": "approved", "findings": []}
+CHANGES = {"verdict": "changes_requested", "findings": ["no error handling"]}
+PASSED = {"verdict": "pass", "evidence": "tried bad input"}
+
+
 def task(title: str, risk: str = "Low", depends_on: list[int] | None = None) -> dict:
     return {"title": title, "risk": risk, "depends_on": depends_on or [], "acceptance": [f"{title} works"]}
 
@@ -133,6 +138,29 @@ class Repo(unittest.TestCase):
 
     def events(self) -> list[dict]:
         return [json.loads(x) for x in (self.root / "logs" / "events.jsonl").read_text().splitlines()]
+
+    # ----- build / review / test -----
+    def commit_in(self, job: dict, name: str = "a.txt", content: str = "x\n") -> Path:
+        wt = Path(job["context"]["worktree"])
+        (wt / name).write_text(content)
+        self.git("add", "-A", cwd=wt)
+        self.git("commit", "-qm", f"change {name}", cwd=wt)
+        return wt
+
+    def build(self, tid: str = "TASK-001", name: str = "a.txt", content: str = "x\n") -> Path:
+        job = self.job(f"{tid}:build")
+        wt = self.commit_in(job, name, content)
+        self.ok(job, {})
+        return wt
+
+    def approve_and_test(self, tid: str = "TASK-001") -> None:
+        for j in self.jobs():
+            if j["id"] in (f"{tid}:review", f"{tid}:security"):
+                self.ok(j, APPROVE)
+        self.ok(self.job(f"{tid}:test"), PASSED)
+
+    def stage(self, tid: str = "TASK-001") -> str:
+        return self.state()["tasks"][tid]["stage"]
 
 
 class ConfigAndState(Repo):
@@ -310,6 +338,95 @@ class Queue(Repo):
         self.assertIn(("manager", "FEAT-001"), roles)
         self.assertIn(("builder", "TASK-001"), roles)
         self.assertIn("`builder`", (self.root / "logs" / "discussions" / "TASK-001.md").read_text())
+
+
+class Proof(Repo):
+    def test_build_runs_in_its_own_worktree(self) -> None:
+        self.to_build()
+        wt = self.build()
+        self.assertEqual(wt, self.root / ".worktrees" / "TASK-001")
+        self.assertEqual(self.stage(), "review")
+        self.assertFalse((self.root / "a.txt").exists())
+        self.assertTrue((self.root / "tasks" / "review" / "TASK-001.md").is_file())
+
+    def test_build_with_failing_tests_refused(self) -> None:
+        self.to_build()
+        job = self.jobs()[0]
+        self.commit_in(job, "BROKEN")
+        res = self.submit(job, {})
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual((self.stage(), self.state()["tasks"]["TASK-001"]["failures"]), ("build", 1))
+
+    def test_build_without_commit_refused(self) -> None:
+        self.to_build()
+        res = self.submit(self.jobs()[0], {})
+        self.assertIn("commit", res.stderr)
+        self.assertEqual(self.stage(), "build")
+
+    def test_dirty_worktree_refused(self) -> None:
+        self.to_build()
+        job = self.jobs()[0]
+        wt = self.commit_in(job)
+        (wt / "forgotten.py").write_text("x = 1\n")
+        res = self.submit(job, {})
+        self.assertIn("forgotten.py", res.stderr)
+        self.assertEqual(self.stage(), "build")
+
+    def test_review_then_test(self) -> None:
+        self.to_build()
+        self.build()
+        self.assertEqual([j["id"] for j in self.jobs()], ["TASK-001:review"])
+        self.assertEqual(self.submit({"id": "TASK-001:test", "claim": "x"}, PASSED).returncode, 1)
+
+    def test_new_commit_cancels_approval(self) -> None:
+        self.to_build()
+        wt = self.build()
+        self.ok(self.jobs()[0], APPROVE)
+        test_job = self.jobs()[0]
+        (wt / "late.txt").write_text("sneaked in\n")
+        self.git("add", "-A", cwd=wt)
+        self.git("commit", "-qm", "late", cwd=wt)
+        self.assertEqual(self.submit(test_job, PASSED).returncode, 1)
+        self.assertEqual(self.stage(), "build")
+        self.assertEqual(self.state()["tasks"]["TASK-001"]["verdicts"], {})
+
+    def test_changes_requested_returns_to_build(self) -> None:
+        self.to_build()
+        self.build()
+        self.ok(self.jobs()[0], CHANGES)
+        job = self.jobs()[0]
+        self.assertEqual(job["id"], "TASK-001:build")
+        self.assertIn("no error handling", job["context"]["task"]["findings"])
+        self.assertEqual(self.submit(job, {}).returncode, 1)  # same commit again
+        results = [e["result"] for e in self.events() if e["event_type"] == "review_verdict"]
+        self.assertEqual(results, ["changes_requested"])
+
+    def test_third_failure_stops_feature(self) -> None:
+        self.to_build(task("one"), task("two"))
+        for n in range(3):
+            job = self.job("TASK-001:build") if n else self.jobs()[0]
+            self.commit_in(job, "BROKEN", f"{n}\n")
+            self.assertEqual(self.submit(job, {}).returncode, 1)
+        self.assertEqual(self.state()["status"], "stopped")
+        self.assertEqual(self.jobs(), [])
+        self.assertIn("TASK-001", self.cli("status"))
+        self.assertTrue((self.root / "tasks" / "waiting-owner" / "TASK-001.md").is_file())
+
+    def test_high_risk_needs_security(self) -> None:
+        self.to_build(task("login", risk="High"))
+        self.build()
+        jobs = {j["id"]: j for j in self.jobs()}
+        self.assertEqual(sorted(jobs), ["TASK-001:review", "TASK-001:security"])
+        self.ok(jobs["TASK-001:review"], APPROVE)
+        self.assertEqual(self.stage(), "review")
+        self.ok(jobs["TASK-001:security"], APPROVE)
+        self.assertEqual(self.stage(), "test")
+
+    def test_builder_takes_next_task_while_review_pending(self) -> None:
+        self.configure(("max_parallel_builders: 3", "max_parallel_builders: 1"))
+        self.to_build(task("one"), task("two"))
+        self.build()
+        self.assertEqual(sorted(j["id"] for j in self.jobs()), ["TASK-001:review", "TASK-002:build"])
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ import uuid
 from pathlib import Path
 
 from feature_config import Config, load_config
+import feature_git as fg
 import feature_records as records
 import feature_state as fs
 
@@ -23,6 +24,8 @@ STAGE_ROLES = {
 NEXT_STAGE = {"intake": "research", "research": "decision", "decision": "design", "design": "plan", "plan": "build"}
 VERDICTS = ("BUILD", "LATER", "REJECT", "NEEDS_INFO")
 RISKS = ("Low", "Medium", "High")
+REVIEW_VERDICTS = ("approved", "changes_requested")
+TEST_VERDICTS = ("pass", "fail")
 
 
 class Rejected(Exception):
@@ -170,8 +173,39 @@ def build_jobs(root: Path, cfg: Config, state: dict, free_builders: int) -> list
         if any(state["tasks"][d]["stage"] != "done" for d in task["depends_on"]):
             continue
         records.move_task(root, tid, "in-progress")
-        context = {"task": task, "feature": state["id"], "request": state["request"]}
+        worktree = fg.ensure_worktree(root, tid, cfg.integration_branch)
+        context = {"task": task, "feature": state["id"], "request": state["request"], "worktree": str(worktree)}
         jobs.append(make_job(root, state, job_id, "build", "builder", {}, context))
+    return jobs
+
+
+def review_roles(task: dict) -> dict[str, str]:
+    """verdict name -> role."""
+    roles = {"review": "reviewer"}
+    if task["risk"] == "High":
+        roles["security"] = "security"
+    return roles
+
+
+def check_jobs(root: Path, state: dict) -> list[dict]:
+    """Review and test jobs; they never wait for a free builder."""
+    jobs = []
+    for tid, task in state["tasks"].items():
+        if task["stage"] == "review":
+            wanted = {n: r for n, r in review_roles(task).items() if n not in task["verdicts"]}
+        elif task["stage"] == "test":
+            wanted = {"test": "tester"}
+        else:
+            continue
+        for name, role in wanted.items():
+            job_id = f"{tid}:{name}"
+            if claimed(state, job_id):
+                continue
+            schema = ({"verdict": " | ".join(TEST_VERDICTS), "evidence": "what you tried and saw"} if name == "test"
+                      else {"verdict": " | ".join(REVIEW_VERDICTS), "findings": "list; required for changes_requested"})
+            context = {"task": task, "feature": state["id"], "commit": task["commit"],
+                       "worktree": str(fg.worktree_path(root, tid))}
+            jobs.append(make_job(root, state, job_id, name, role, schema, context))
     return jobs
 
 
@@ -180,7 +214,7 @@ def feature_jobs(root: Path, cfg: Config, state: dict, free_builders: int) -> li
     if state["status"] != "running":
         return []
     if stage == "build":
-        return build_jobs(root, cfg, state, free_builders)
+        return check_jobs(root, state) + build_jobs(root, cfg, state, free_builders)
     if stage not in STAGE_ROLES:
         return []
     context = {k: state[k] for k in ("request", "questions", "answers", "results")}
@@ -227,8 +261,110 @@ def _apply(state: dict, cfg: Config, stage: str, role: str, result: dict) -> Non
         state["stage"] = NEXT_STAGE[stage]
 
 
+def find_task(root: Path, tid: str) -> dict:
+    for state in fs.all_features(root):
+        if tid in state["tasks"]:
+            return state
+    raise Rejected(f"unknown task {tid}")
+
+
+def _current(root: Path, job_id: str, claim: str) -> tuple[dict, dict]:
+    """The feature and task a task job belongs to, if the job is still current."""
+    tid, _, name = job_id.partition(":")
+    state = find_task(root, tid)
+    task = state["tasks"][tid]
+    wanted = {"build": "build", "review": "review", "security": "review", "test": "test"}.get(name)
+    if state["status"] != "running" or wanted != task["stage"] or (name == "security" and task["risk"] != "High"):
+        raise Rejected(f"{job_id} is not the current step of {tid}")
+    check_claim(state, job_id, claim)
+    return state, task
+
+
+def _fail(root: Path, cfg: Config, state: dict, tid: str, findings: list[str]) -> None:
+    """Send a task back to the builder, or stop the feature after too many tries."""
+    task = state["tasks"][tid]
+    task.update(stage="build", verdicts={}, findings=findings, failures=task["failures"] + 1)
+    for job_id in [j for j in state["claims"] if j.startswith(f"{tid}:")]:
+        del state["claims"][job_id]
+    if task["failures"] >= cfg.max_retries:
+        state.update(status="stopped", note=f"{tid} failed {task['failures']} times: {findings[0][:300]}")
+        records.move_task(root, tid, "waiting-owner")
+    else:
+        records.move_task(root, tid, "in-progress")
+
+
+def submit_build(root: Path, cfg: Config, job_id: str, claim: str) -> None:
+    tid = job_id.partition(":")[0]
+    with fs.locked(root):
+        _, task = _current(root, job_id, claim)
+        previous = task["commit"]
+    worktree = fg.worktree_path(root, tid)
+    leftover = fg.dirty(worktree)
+    if leftover:
+        raise Rejected(f"commit or ignore these files in {worktree} first:\n{leftover}")
+    if fg.head(worktree) == previous or not fg.commits_ahead(worktree, cfg.integration_branch):
+        raise Rejected(f"{tid} has no new commit in {worktree}")
+    gate = fg.run_gate(worktree, cfg)  # outside the lock: it can take minutes
+    with fs.locked(root):
+        state, task = _current(root, job_id, claim)
+        if gate.ok:
+            task.update(stage="review", commit=gate.commit, tested=gate.tested, verdicts={}, gate=gate.output)
+            del state["claims"][job_id]
+            records.move_task(root, tid, "review")
+        else:
+            _fail(root, cfg, state, tid, [gate.output])
+        fs.save_feature(root, state)
+    records.log(root, "builder", tid, "test_run", "pass" if gate.ok else "fail", "gate run by the engine")
+    records.discuss(root, tid, "builder", f"gate {'passed' if gate.ok else 'failed'} at {gate.commit[:9]}")
+    if not gate.ok:
+        raise Rejected(f"the gate failed:\n{gate.output}")
+
+
+def submit_check(root: Path, cfg: Config, job_id: str, claim: str, result: object) -> None:
+    tid, _, name = job_id.partition(":")
+    if not isinstance(result, dict):
+        raise Rejected("the result must be a JSON object")
+    allowed = TEST_VERDICTS if name == "test" else REVIEW_VERDICTS
+    if result.get("verdict") not in allowed:
+        raise Rejected(f"'verdict' must be one of {', '.join(allowed)}")
+    passed = result["verdict"] in ("approved", "pass")
+    notes = [_text(result, "evidence")] if name == "test" else _texts(result, "findings")
+    if not passed and not notes:
+        raise Rejected("a refusal needs at least one finding")
+    role = {"review": "reviewer", "security": "security", "test": "tester"}[name]
+    with fs.locked(root):
+        state, task = _current(root, job_id, claim)
+        worktree = fg.worktree_path(root, tid)
+        if fg.head(worktree) != task["commit"] or fg.dirty(worktree, untracked=False):
+            task.update(stage="build", verdicts={})
+            for stale in [j for j in state["claims"] if j.startswith(f"{tid}:")]:
+                del state["claims"][stale]
+            records.move_task(root, tid, "in-progress")
+            fs.save_feature(root, state)
+            raise Rejected(f"{tid} changed after the gate ran; earlier verdicts are cancelled, build again")
+        del state["claims"][job_id]
+        if not passed:
+            _fail(root, cfg, state, tid, notes)
+        else:
+            task["verdicts"][name] = {"commit": task["commit"], "notes": notes}
+            if name == "test":
+                task["stage"] = "merge"
+            elif set(review_roles(task)) <= set(task["verdicts"]):
+                task["stage"] = "test"
+        fs.save_feature(root, state)
+    event = "test_run" if name == "test" else "review_verdict"
+    records.log(root, role, tid, event, result["verdict"], "; ".join(notes) or result["verdict"])
+    records.discuss(root, tid, role, f"{result['verdict']} at {task['commit'][:9]}: {'; '.join(notes)}")
+
+
 def submit(root: Path, job_id: str, claim: str, result: object) -> None:
     cfg = load_config(root)
+    if job_id.startswith("TASK-"):
+        if job_id.endswith(":build"):
+            submit_build(root, cfg, job_id, claim)
+        else:
+            submit_check(root, cfg, job_id, claim, result)
+        return
     fid, _, key = job_id.partition(":")
     stage, _, role = key.partition(".")
     with fs.locked(root):

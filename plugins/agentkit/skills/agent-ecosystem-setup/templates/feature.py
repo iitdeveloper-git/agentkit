@@ -17,6 +17,9 @@ sys.dont_write_bytecode = True  # never leave __pycache__ in the user's project
 from feature_config import ConfigError, load_config  # noqa: E402
 import feature_state as fs  # noqa: E402
 import feature_steps as steps  # noqa: E402
+import feature_inbox as inbox  # noqa: E402
+import console_inbox  # noqa: E402
+import urllib.error  # noqa: E402
 
 
 def require_terminal(what: str) -> None:
@@ -24,8 +27,47 @@ def require_terminal(what: str) -> None:
         raise fs.StateError(f"'{what}' is for the owner: run it yourself in a terminal")
 
 
+def claim_from_inbox(wanted: str) -> dict:
+    """Pick a queued Console inbox item (the oldest, or the named one) and claim it."""
+    try:
+        queued = console_inbox.list_inbox("queued")
+        queued.sort(key=lambda i: str(i.get("created_at") or ""))
+        if wanted:
+            queued = [i for i in queued if str(i.get("inbox_id")) == wanted]
+            if not queued:
+                raise fs.StateError(f"{wanted} is not a queued item of this repo's inbox")
+        if not queued:
+            return {}
+        item = queued[0]
+        if not str(item.get("requirement") or item.get("title") or "").strip():
+            raise fs.StateError(f"inbox item {item.get('inbox_id')} has no text")
+        console_inbox.claim_item(str(item["inbox_id"]))
+        return item
+    except urllib.error.HTTPError as exc:
+        raise fs.StateError(f"the Console refused ({exc.code}); the item may already be claimed") from exc
+    except (RuntimeError, urllib.error.URLError) as exc:
+        raise fs.StateError(f"cannot reach the Console inbox: {exc}") from exc
+
+
 def cmd_new(root: Path, args: argparse.Namespace) -> None:
     load_config(root)
+    if args.from_inbox is not None:
+        if args.request.strip():
+            raise fs.StateError("give either the request text or --from-inbox, not both")
+        item = claim_from_inbox(args.from_inbox.strip())
+        if not item:
+            print("no queued requirements in the Console inbox")
+            return
+        text = str(item.get("requirement") or item.get("title")).strip()
+        try:
+            print(fs.create_feature(root, text, inbox_id=str(item["inbox_id"])))
+        except Exception:
+            try:  # do not leave the item claimed by nobody
+                console_inbox.update_status(str(item["inbox_id"]), "queued", role="manager", note="could not start")
+            except Exception:
+                pass
+            raise
+        return
     request = args.request.strip()
     if not request:
         raise fs.StateError("the request is empty")
@@ -82,7 +124,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="feature", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("new", help="start a feature from the owner's request")
-    p.add_argument("request")
+    p.add_argument("request", nargs="?", default="")
+    p.add_argument("--from-inbox", nargs="?", const="", default=None, metavar="ID",
+                   help="claim a Console inbox requirement (the oldest queued, or ID) instead of typing one")
     p.set_defaults(func=cmd_new)
     sub.add_parser("status", help="list features and tasks").set_defaults(func=cmd_status)
     p = sub.add_parser("next", help="print and claim every job that is ready")
@@ -114,10 +158,15 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        args.func(fs.main_root(Path.cwd()), args)
+        root = fs.main_root(Path.cwd())
+        args.func(root, args)
     except (ConfigError, fs.StateError, steps.Rejected) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    try:
+        inbox.sync_all(root)  # report changed statuses to the Console inbox; never affects the result
+    except Exception as exc:
+        print(f"warning: Console inbox report skipped ({exc})", file=sys.stderr)
     return 0
 
 

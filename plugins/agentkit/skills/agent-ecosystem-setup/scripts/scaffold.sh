@@ -61,7 +61,7 @@ cp_safe "$SKILL_DIR/templates/role.md"                   docs/agent-ecosystem/ro
 
 # Feature engine (/feature) and the telemetry it logs through
 exe() { local had=0; [[ -e "$2" ]] && had=1; cp_safe "$1" "$2"; if ((!had && !DRY)); then chmod +x "$2"; fi; }
-engine=(feature_config feature_state feature_steps feature_git feature_records)
+engine=(feature_config feature_state feature_steps feature_git feature_records feature_inbox console_inbox)
 if ((UPGRADE)); then
   for m in "${engine[@]}" telemetry_outbox; do cp_upgrade "$SKILL_DIR/templates/$m.py" "scripts/agents/$m.py" 0; done
   cp_upgrade "$SKILL_DIR/templates/feature.py" scripts/agents/feature 1

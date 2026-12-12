@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.3.4 — 2026-12-13
+- **Console inbox to `/feature` (`templates/feature_inbox.py`):** `feature new --from-inbox [ID]` claims the oldest queued CEO requirement (or the named one) and starts a feature from its text; the text is the CEO's request, the product manager still decides. The engine then reports progress to the inbox item by itself: `in_progress`, `needs_info` (the PM's questions, or a stopped task), `rejected` (reason and alternative) and `done`. Reporting is best effort: a Console that is down or not configured never fails a command, and the latest status is retried by the next one. Notes are redacted and trimmed to 500 characters.
+- **Setup:** installs `feature_inbox.py` and `console_inbox.py` with the engine. Existing repos: `scaffold.sh --upgrade`.
+
 ## v1.3.3 — 2026-12-13
 - **Mistakes reach the Console (`templates/telemetry_outbox.py`):** unsynced rows of the local `mistakes` table are sent with events (`"mistakes"` list, up to 50 per request) and marked synced only when the Console answers with `mistakes_accepted` covering them. A Console that predates this (no such field) leaves them queued; rows with an unknown category or severity are never sent, and long text is trimmed to the Console's limits, so one bad row cannot block events. Needs agentkit-console with `POST /api/v1/ingest` mistakes support.
 

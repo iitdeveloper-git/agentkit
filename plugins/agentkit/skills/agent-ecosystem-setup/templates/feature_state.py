@@ -109,12 +109,13 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def create_feature(root: Path, request: str) -> str:
+def create_feature(root: Path, request: str, inbox_id: str = "") -> str:
     with locked(root):
         numbers = [int(p.stem.split("-")[1]) for p in state_dir(root).glob("FEAT-*.json")]
         fid = f"FEAT-{max(numbers, default=0) + 1:03d}"
         save_feature(root, {
             "id": fid, "request": request, "created": now(), "status": "running", "stage": "intake",
             "results": {}, "claims": {}, "questions": [], "answers": [], "tasks": {}, "note": "",
+            **({"inbox_id": inbox_id, "posted": "in_progress"} if inbox_id else {}),
         })
     return fid

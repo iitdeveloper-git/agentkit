@@ -147,6 +147,11 @@ flowchart LR
 
 ### 🏢 Org chart
 
+![AgentKit Org & Live Execution Flow](docs/assets/execution-flow.svg)
+
+<details>
+<summary>Mermaid source (text hierarchy)</summary>
+
 ```mermaid
 flowchart TB
     O["👤 You: Owner / CEO<br/><b>final say</b>"]
@@ -166,6 +171,8 @@ flowchart TB
     TE --> UX["🎨 UI/UX"]
     SE --> DO["📚 Docs"]
 ```
+
+</details>
 
 ### 🧠 The learning loop
 

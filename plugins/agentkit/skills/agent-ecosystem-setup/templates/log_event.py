@@ -141,6 +141,7 @@ def main() -> int:
     tool = args.tool
     summary = args.summary
     raw = ""
+    payload_agent = ""  # a subagent names itself in the hook payload (Claude Code: agent_type)
 
     if args.from_hook and not sys.stdin.isatty():
         raw = sys.stdin.read().strip()
@@ -151,6 +152,9 @@ def main() -> int:
                     sid = payload.get("session_id") or payload.get("conversationId")
                     if isinstance(sid, str) and sid:
                         session_id = sid
+                    declared = payload.get("agent_type")
+                    if isinstance(declared, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", declared.strip()):
+                        payload_agent = declared.strip().lower()
                     hook_name = payload.get("hookEventName") or payload.get("hook_event_name") or ""
                     if isinstance(hook_name, str) and hook_name and not hook_event:
                         hook_event = f"hook_{hook_name.lower()}"
@@ -168,6 +172,11 @@ def main() -> int:
     # A placeholder model must not block (or overwrite) the one recorded for this session.
     if args.model.strip().lower() in {"unknown", "default"}:
         args.model = ""
+
+    # Precedence: explicit flag/env > the subagent's own declaration > session map > worktree > orchestrator.
+    from_payload = args.agent == "unknown" and bool(payload_agent)
+    if from_payload:
+        args.agent = payload_agent
 
     roles_map = load_session_roles(SESSION_ROLES_FILE)
     if session_id and session_id in roles_map and isinstance(roles_map[session_id], dict):
@@ -199,7 +208,8 @@ def main() -> int:
         else:
             args.model = ""
 
-    if session_id and args.agent not in {"", "unknown", "orchestrator"}:
+    # A subagent shares its parent's session id: never record that id as the subagent's role.
+    if session_id and not from_payload and args.agent not in {"", "unknown", "orchestrator"}:
         save_session_role(
             SESSION_ROLES_FILE,
             SESSION_ROLES_LOCK,

@@ -728,5 +728,85 @@ class MistakeSyncTests(unittest.TestCase):
         self.assertEqual(self.requests[0]["mistakes"], [])
 
 
+class ProjectTelemetryConfigTests(unittest.TestCase):
+    """telemetry.repo_id and telemetry.extra_secret_patterns in ecosystem.yaml, for every editor and shell."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve() / "folder-name"
+        self.root.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("AGENT") }
+        self.env["AGENTKIT_DISABLE_BG"] = "1"
+
+    def yaml(self, text: str) -> None:
+        (self.root / "ecosystem.yaml").write_text(text, encoding="utf-8")
+
+    def event(self, summary: str = "s", **env: str) -> dict:
+        subprocess.run([sys.executable, "-B", str(TEMPLATES / "log_event.py"), "--agent", "builder", "--task-id", "T-1",
+                        "--event-type", "gate", "--summary", summary], cwd=str(self.root), env={**self.env, **env}, check=True)
+        return json.loads((self.root / "logs" / "events.jsonl").read_text().splitlines()[-1])
+
+    def mistake(self, description: str = "d", **env: str) -> dict:
+        res = subprocess.run([sys.executable, "-B", str(TEMPLATES / "log_mistake.py"), "--category", "regression",
+                              "--caught-by", "ci", "--description", description, "--agent", "builder"],
+                             cwd=str(self.root), env={**self.env, **env}, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return json.loads((self.root / "logs" / "mistakes.jsonl").read_text().splitlines()[-1])
+
+    def test_without_config_the_folder_name_is_used(self) -> None:
+        self.assertEqual(self.event()["repo"], "folder-name")
+        self.assertEqual(self.mistake()["repo"], "folder-name")
+
+    def test_repo_id_from_ecosystem_yaml(self) -> None:
+        self.yaml("project:\n  name: other\ntelemetry:\n  level: metadata\n  repo_id: sendrin   # console project\n")
+        self.assertEqual(self.event()["repo"], "sendrin")
+        self.assertEqual(self.mistake()["repo"], "sendrin")
+
+    def test_environment_beats_the_file(self) -> None:
+        self.yaml("telemetry:\n  repo_id: sendrin\n")
+        self.assertEqual(self.event(AGENT_REPO="forced")["repo"], "forced")
+
+    def test_repo_id_outside_the_telemetry_section_is_ignored(self) -> None:
+        self.yaml("other:\n  repo_id: wrong\ntelemetry:\n  level: metadata\n")
+        self.assertEqual(self.event()["repo"], "folder-name")
+
+    def test_unsafe_repo_id_is_ignored(self) -> None:
+        self.yaml('telemetry:\n  repo_id: "bad name/with slash"\n')
+        self.assertEqual(self.event()["repo"], "folder-name")
+
+    def test_extra_secret_patterns_redact_events_and_mistakes(self) -> None:
+        self.yaml("telemetry:\n  extra_secret_patterns:\n"
+                  "    - 'sendrin_[A-Za-z0-9_-]+\\.[A-Za-z0-9_.-]+'   # api keys\n"
+                  '    - "internal-[0-9]{6}"\n  retention_days: 14\n')
+        ev = self.event("key sendrin_abc123.secretpart1 and internal-123456 done")
+        self.assertNotIn("secretpart1", ev["summary"])
+        self.assertNotIn("123456", ev["summary"])
+        self.assertIn("[REDACTED]", ev["summary"])
+        self.assertNotIn("secretpart1", self.mistake("leaked sendrin_abc123.secretpart1")["description"])
+
+    def test_generic_redaction_still_applies_with_a_config(self) -> None:
+        self.yaml("telemetry:\n  extra_secret_patterns:\n    - 'zzz[0-9]+'\n")
+        self.assertNotIn("abcdef0123456789", self.event("password=abcdef0123456789")["summary"])
+
+    def test_bad_or_excessive_patterns_do_not_break_logging(self) -> None:
+        many = "".join(f"    - 'p{i}x'\n" for i in range(40))
+        self.yaml("telemetry:\n  extra_secret_patterns:\n    - '[unclosed'\n    - '" + "a" * 500 + "'\n" + many)
+        self.assertEqual(self.event("hello p3x")["summary"], "hello [REDACTED]")
+        self.assertEqual(self.event("p30x")["summary"], "p30x")  # only the first 20 patterns count
+
+    def test_config_is_read_from_the_main_checkout_in_a_worktree(self) -> None:
+        subprocess.run(["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@e.com", "commit",
+                        "-q", "--allow-empty", "-m", "i"], check=True)
+        self.yaml("telemetry:\n  repo_id: sendrin\n")
+        wt = self.root / ".worktrees" / "W"
+        subprocess.run(["git", "-C", str(self.root), "worktree", "add", "-q", "-b", "w", str(wt)], check=True)
+        subprocess.run([sys.executable, "-B", str(TEMPLATES / "log_event.py"), "--agent", "builder", "--task-id", "T-1",
+                        "--event-type", "gate", "--summary", "x"], cwd=str(wt), env=self.env, check=True)
+        last = json.loads((self.root / "logs" / "events.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(last["repo"], "sendrin")
+
+
 if __name__ == "__main__":
     unittest.main()

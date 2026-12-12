@@ -1,5 +1,8 @@
 # Changelog
 
+## v1.3.5 — 2026-12-13
+- **Per-project telemetry settings in `ecosystem.yaml` (`telemetry:`):** `repo_id` sets the project id events and mistakes are filed under (default: the folder name; `AGENT_REPO` still wins), and `extra_secret_patterns` adds regexes that are redacted from every event and mistake (max 20, 200 characters each; invalid ones are skipped). Works the same in every editor and shell, so a project that used to carry its own forked logger can use the shipped scripts. Both keys are optional; nothing changes without them.
+
 ## v1.3.4 — 2026-12-13
 - **Console inbox to `/feature` (`templates/feature_inbox.py`):** `feature new --from-inbox [ID]` claims the oldest queued CEO requirement (or the named one) and starts a feature from its text; the text is the CEO's request, the product manager still decides. The engine then reports progress to the inbox item by itself: `in_progress`, `needs_info` (the PM's questions, or a stopped task), `rejected` (reason and alternative) and `done`. Reporting is best effort: a Console that is down or not configured never fails a command, and the latest status is retried by the next one. Notes are redacted and trimmed to 500 characters.
 - **Setup:** installs `feature_inbox.py` and `console_inbox.py` with the engine. Existing repos: `scaffold.sh --upgrade`.

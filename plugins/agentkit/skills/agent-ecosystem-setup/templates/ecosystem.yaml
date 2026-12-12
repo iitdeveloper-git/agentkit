@@ -162,6 +162,9 @@ telemetry:                     # telemetry-contract.md (v1.0)
   sync_batch_size: 50
   sync_timeout_seconds: 1.5
   redact_before_push: true
+  # repo_id: my-console-project             # optional: project id in the Console; default is the folder name (env AGENT_REPO wins)
+  # extra_secret_patterns:                   # optional: regexes redacted from every event and mistake, on top of the built-ins
+  #   - 'myapp_[A-Za-z0-9_-]+\.[A-Za-z0-9_.-]+'   # (max 20, each up to 200 chars; invalid ones are skipped)
 
 team:                          # governance.md (multi-developer / multi-laptop mode)
   mode: solo                   # solo | team

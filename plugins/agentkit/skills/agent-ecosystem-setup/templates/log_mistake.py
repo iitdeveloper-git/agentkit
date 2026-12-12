@@ -21,7 +21,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True  # never leave __pycache__ in the user's project
 
 from telemetry_outbox import (  # noqa: E402
-    MISTAKE_CATEGORIES, MISTAKE_SEVERITIES, MISTAKES_SCHEMA, machine_id, redact, resolve_main_root,
+    MISTAKE_CATEGORIES, MISTAKE_SEVERITIES, MISTAKES_SCHEMA, default_repo_id, machine_id, redact, resolve_main_root,
 )
 
 MAIN_ROOT = resolve_main_root(Path(__file__).resolve().parents[2])
@@ -77,7 +77,7 @@ def main() -> int:
     p.add_argument("--model", default=os.environ.get("AGENT_MODEL", ""))
     p.add_argument("--runtime", default=os.environ.get("AGENT_RUNTIME", ""))
     p.add_argument("--task", default=os.environ.get("AGENT_TASK_ID", "unassigned"))
-    p.add_argument("--repo", default=os.environ.get("AGENT_REPO", MAIN_ROOT.name))
+    p.add_argument("--repo", default=default_repo_id(MAIN_ROOT.name))
     p.add_argument("--category", choices=CATEGORIES)
     p.add_argument("--severity", default="medium", choices=SEVERITIES)
     p.add_argument("--files", nargs="*", default=[])

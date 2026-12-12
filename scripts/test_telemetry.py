@@ -444,6 +444,41 @@ class TelemetryTests(unittest.TestCase):
             self.assertEqual(len(rows), 2)
             self.assertTrue(all(r["agent"] == "builder" and r["task_id"] == "WT-REF-1" for r in rows))
 
+    def test_console_inbox_client_list_claim_status_and_https_guard(self) -> None:
+        import console_inbox as ci
+
+        with mock.patch.dict(os.environ, {"AGENTKIT_CONSOLE_URL": "http://remote.example.com", "AGENTKIT_INGEST_TOKEN": "tok"}):
+            with self.assertRaises(RuntimeError):
+                ci.list_inbox()
+
+        calls: list[tuple[str, str]] = []
+
+        class _Resp:
+            def __init__(self, body: dict): self._b = json.dumps(body).encode("utf-8")
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return self._b
+
+        class _Opener:
+            def open(self, req, timeout=5.0):
+                calls.append((req.get_method(), req.full_url))
+                if req.full_url.endswith("/claim"):
+                    return _Resp({"item": {"inbox_id": "req_1", "status": "in_progress"}})
+                if req.full_url.endswith("/status"):
+                    return _Resp({"item": {"inbox_id": "req_1", "status": "rejected", "status_note": "Out of scope"}})
+                return _Resp({"items": [{"inbox_id": "req_1", "status": "queued"}]})
+
+        with (
+            mock.patch.dict(os.environ, {"AGENTKIT_CONSOLE_URL": "https://agentkit.iitdeveloper.com", "AGENTKIT_INGEST_TOKEN": "tok"}),
+            mock.patch.object(ci.urllib.request, "build_opener", return_value=_Opener()),
+        ):
+            self.assertEqual(ci.list_inbox()[0]["inbox_id"], "req_1")
+            self.assertEqual(ci.claim_item("req_1")["status"], "in_progress")
+            res = ci.update_status("req_1", "rejected", role="product-manager", note="Out of scope")
+            self.assertEqual(res["status"], "rejected")
+            self.assertEqual(res["status_note"], "Out of scope")
+        self.assertEqual([c[0] for c in calls], ["GET", "POST", "POST"])
+
 
 if __name__ == "__main__":
     unittest.main()

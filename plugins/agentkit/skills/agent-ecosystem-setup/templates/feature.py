@@ -33,6 +33,9 @@ def cmd_status(root: Path, args: argparse.Namespace) -> None:
         print(f"{state['id']}  {state['status']:<12} {state['stage']:<9} {state['request'][:70]}")
         if state["note"]:
             print(f"          {state['note']}")
+        busy = [job for job in state["claims"] if steps.claimed(state, job)]
+        if busy:
+            print(f"          in progress: {', '.join(busy)} (if that session is gone: feature next --resume)")
         for tid, task in state["tasks"].items():
             print(f"          {tid}  {task['stage']:<13} {task['risk']:<6} {task['title'][:60]}")
             if task.get("note"):
@@ -40,7 +43,7 @@ def cmd_status(root: Path, args: argparse.Namespace) -> None:
 
 
 def cmd_next(root: Path, args: argparse.Namespace) -> None:
-    print(json.dumps(steps.ready_jobs(root), indent=2))
+    print(json.dumps(steps.ready_jobs(root, resume=args.resume), indent=2))
 
 
 def cmd_submit(root: Path, args: argparse.Namespace) -> None:
@@ -61,6 +64,11 @@ def cmd_approve(root: Path, args: argparse.Namespace) -> None:
     steps.approve(root, args.task)
 
 
+def cmd_retry(root: Path, args: argparse.Namespace) -> None:
+    require_terminal("retry")
+    steps.retry(root, args.task)
+
+
 def cmd_override(root: Path, args: argparse.Namespace) -> None:
     require_terminal("override")
     steps.override(root, args.feature, args.reason)
@@ -73,7 +81,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("request")
     p.set_defaults(func=cmd_new)
     sub.add_parser("status", help="list features and tasks").set_defaults(func=cmd_status)
-    sub.add_parser("next", help="print and claim every job that is ready").set_defaults(func=cmd_next)
+    p = sub.add_parser("next", help="print and claim every job that is ready")
+    p.add_argument("--resume", action="store_true", help="take over jobs of a session that stopped")
+    p.set_defaults(func=cmd_next)
+    p = sub.add_parser("retry", help="owner: try a stopped task again")
+    p.add_argument("task")
+    p.set_defaults(func=cmd_retry)
     p = sub.add_parser("submit", help="hand in the result of a job")
     p.add_argument("job")
     p.add_argument("--claim", required=True)

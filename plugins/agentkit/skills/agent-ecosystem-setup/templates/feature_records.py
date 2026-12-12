@@ -47,7 +47,11 @@ def task_files(root: Path) -> list[Path]:
 
 
 def next_task_number(root: Path) -> int:
-    found = (re.match(r"TASK-(\d+)", p.stem) for p in task_files(root))
+    """Also skip numbers that old task branches use, so new work never builds on them."""
+    res = subprocess.run(["git", "-C", str(root), "for-each-ref", "--format=%(refname:short)", "refs/heads/task",
+                          "refs/remotes/origin/task"], capture_output=True, text=True)
+    names = [p.stem for p in task_files(root)] + [r.rsplit("/", 1)[-1] for r in res.stdout.split()]
+    found = (re.match(r"TASK-(\d+)", name) for name in names)
     return max((int(m.group(1)) for m in found if m), default=0) + 1
 
 

@@ -571,8 +571,7 @@ class PullRequestMode(Repo):
         self.git("push", "-q", "origin", "main", "dev")
         bin_dir = Path(remote.name) / "bin"
         bin_dir.mkdir()
-        self.checks = Path(remote.name) / "checks"
-        self.checks.write_text("PENDING")
+        self.remote = Path(remote.name)
         gh = bin_dir / "gh"
         gh.write_text(f"""#!{sys.executable}
 import json, pathlib, subprocess, sys
@@ -582,9 +581,11 @@ marker = box / ('pr-' + sys.argv[3].replace('/', '-') if cmd != 'create' else 'p
 if cmd == 'view':
     if not marker.exists():
         sys.exit('no pull requests found')
-    state = (box / 'checks').read_text()
+    oid = subprocess.run(['git', '--git-dir', str(box), 'rev-parse', sys.argv[3]], capture_output=True, text=True).stdout.strip()
+    result = box / ('checks-' + oid)
+    state = result.read_text() if result.exists() else 'PENDING'
     check = {{'__typename': 'CheckRun', 'status': 'IN_PROGRESS' if state == 'PENDING' else 'COMPLETED', 'conclusion': '' if state == 'PENDING' else state}}
-    print(json.dumps({{'state': marker.read_text(), 'statusCheckRollup': [check]}}))
+    print(json.dumps({{'state': marker.read_text(), 'headRefOid': oid, 'statusCheckRollup': [check]}}))
 elif cmd == 'create':
     marker.write_text('OPEN')
 elif cmd == 'merge':
@@ -594,19 +595,60 @@ elif cmd == 'merge':
         gh.chmod(0o755)
         self.env["PATH"] = f"{bin_dir}{os.pathsep}{self.env['PATH']}"
 
+    def ci(self, result: str) -> None:
+        """CI finishes on whatever commit the pushed branch points at now."""
+        oid = self.git("--git-dir", str(self.remote), "rev-parse", "task/TASK-001")
+        (self.remote / f"checks-{oid}").write_text(result)
+
+    def remote_dev(self) -> list[str]:
+        return self.git("--git-dir", str(self.remote), "ls-tree", "--name-only", "dev").splitlines()
+
+    def move_remote_dev(self) -> None:
+        self.git("checkout", "-q", "dev")
+        (self.root / "other.txt").write_text("from a colleague\n")
+        self.git("add", "other.txt")
+        self.git("commit", "-qm", "other")
+        self.git("push", "-q", "origin", "dev")
+
+    def test_green_result_of_an_older_commit_does_not_merge_a_newer_one(self) -> None:
+        self.to_build()
+        self.finish()
+        self.ci("SUCCESS")
+        self.move_remote_dev()
+        self.ok(self.jobs()[0], APPROVE)  # the same call updates the branch and offers review again
+        self.ok(self.jobs()[0], PASSED)
+        self.jobs()
+        self.assertEqual(self.stage(), "merge")
+        self.assertNotIn("a.txt", self.remote_dev())
+        self.ci("SUCCESS")
+        self.jobs()
+        self.assertEqual(self.stage(), "done")
+
+    def test_old_ci_failure_does_not_fail_the_fixed_commit(self) -> None:
+        self.to_build()
+        self.finish()
+        self.ci("FAILURE")
+        job = self.jobs()[0]
+        self.commit_in(job, "fix.txt")
+        self.ok(job, {})
+        self.approve_and_test()
+        self.jobs()
+        task_state = self.state()["tasks"]["TASK-001"]
+        self.assertEqual((task_state["stage"], task_state["failures"]), ("merge", 1))
+
     def test_pr_mode_waits_for_green_checks(self) -> None:
         self.to_build()
         self.finish()
         self.assertEqual(self.stage(), "merge")
-        self.checks.write_text("SUCCESS")
+        self.ci("SUCCESS")
         self.jobs()
         self.assertEqual(self.stage(), "done")
         self.assertIn("a.txt", self.git("ls-tree", "--name-only", "origin/dev").splitlines())
 
     def test_pr_mode_failed_check_returns_to_build(self) -> None:
-        self.checks.write_text("FAILURE")
         self.to_build()
         self.finish()  # opens the pull request
+        self.ci("FAILURE")
         self.jobs()  # sees the failed check
         self.assertEqual(self.stage(), "build")
 
@@ -660,6 +702,15 @@ class Scaffold(Repo):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertNotIn("warning", res.stderr)
 
+    def test_scaffold_skips_the_whole_engine_on_a_clash(self) -> None:
+        project = self.project()
+        (project / "scripts" / "agents").mkdir(parents=True)
+        (project / "scripts" / "agents" / "feature").write_text("my own tool")
+        out = self.scaffold(project)
+        self.assertFalse((project / ".claude" / "commands" / "feature.md").exists())
+        self.assertFalse((project / "scripts" / "agents" / "feature_steps.py").exists())
+        self.assertIn("feature engine NOT installed", out)
+
     def test_scaffold_keeps_existing_files(self) -> None:
         project = self.project()
         mine = project / ".claude" / "commands" / "feature.md"
@@ -670,7 +721,130 @@ class Scaffold(Repo):
         out = self.scaffold(project)
         self.assertEqual(mine.read_text(), "mine")
         self.assertEqual((project / "scripts" / "agents" / "feature").read_text(), "mine too")
-        self.assertIn("exists, skipped  .claude/commands/feature.md", out)
+        self.assertIn("feature engine NOT installed", out)
+
+
+class ReviewFindings(Repo):
+    def release_mode(self) -> None:
+        self.configure(("mode: gated ", "mode: release-approval "))
+        self.git("commit", "-qam", "release mode")
+
+    def core_roles_only(self) -> None:
+        self.configure(("cto, ", ""), ("market-analyst, ", ""), ("ui-ux-designer, docs-writer, sales-marketing, ", ""))
+
+    def test_build_decision_needs_no_alternative(self) -> None:
+        self.to_decision()
+        self.ok(self.jobs()[0], {k: v for k, v in BUILD_IT.items() if k != "alternative"})
+
+    def test_error_in_one_feature_keeps_the_others_jobs(self) -> None:
+        self.to_build()
+        (self.root / ".worktrees").mkdir(exist_ok=True)
+        (self.root / ".worktrees" / "TASK-001").write_text("in the way")
+        self.cli("new", "second")
+        self.assertEqual([j["id"] for j in self.jobs()], ["FEAT-002:intake"])
+        self.assertIn("TASK-001", self.cli("status"))
+        (self.root / ".worktrees" / "TASK-001").unlink()
+        self.assertEqual([j["id"] for j in self.jobs()], ["TASK-001:build"])
+
+    def test_resume_takes_over_a_dead_sessions_jobs(self) -> None:
+        self.cli("new", "x")
+        old = self.jobs()[0]
+        self.assertIn("in progress: FEAT-001:intake", self.cli("status"))
+        new = json.loads(self.cli("next", "--resume"))[0]
+        self.assertEqual(new["id"], old["id"])
+        self.assertEqual(self.submit(old, INTAKE).returncode, 1)
+        self.ok(new, INTAKE)
+
+    def test_answer_skips_research_when_no_researcher_is_enabled(self) -> None:
+        self.core_roles_only()
+        self.cli("new", "x")
+        self.ok(self.jobs()[0], {**INTAKE, "questions": ["which?"]})
+        self.cli("answer", "FEAT-001", "this one")
+        self.assertEqual([j["id"] for j in self.jobs()], ["FEAT-001:decision"])
+
+    def test_owner_can_retry_a_stopped_task(self) -> None:
+        import feature_steps
+
+        self.configure(("max_retries_per_task: 3", "max_retries_per_task: 1"))
+        self.to_build()
+        job = self.jobs()[0]
+        self.commit_in(job, "BROKEN")
+        self.submit(job, {})
+        self.assertEqual(self.state()["status"], "stopped")
+        self.assertIn("terminal", self.run_cli("retry", "TASK-001").stderr)
+        feature_steps.retry(self.root, "TASK-001")
+        self.assertEqual([j["id"] for j in self.jobs()], ["TASK-001:build"])
+        self.assertEqual(self.state()["tasks"]["TASK-001"]["failures"], 0)
+
+    def test_integration_branch_may_not_be_main(self) -> None:
+        self.configure(("integration_branch: dev ", "integration_branch: main "))
+        res = self.run_cli("new", "x")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("integration_branch", res.stderr)
+
+    def test_killed_process_does_not_keep_the_lock(self) -> None:
+        code = ("import os,sys; sys.path.insert(0, sys.argv[1]); import feature_state as fs; from pathlib import Path\n"
+                "with fs.locked(Path(sys.argv[2])): os._exit(9)")
+        subprocess.run([sys.executable, "-B", "-c", code, str(TEMPLATES), str(self.root)], env=self.env)
+        res = subprocess.run([sys.executable, str(self.root / "scripts" / "agents" / "feature"), "new", "x"],
+                             cwd=self.root, env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def assert_held_in_release_mode(self, name: str) -> None:
+        self.release_mode()
+        self.to_build()
+        job = self.jobs()[0]
+        wt = Path(job["context"]["worktree"])
+        (wt / name).parent.mkdir(parents=True, exist_ok=True)
+        (wt / name).write_text("x\n")
+        self.git("add", "-f", "-A", cwd=wt)
+        self.git("commit", "-qm", "c", cwd=wt)
+        self.ok(job, {})
+        self.approve_and_test()
+        self.assertEqual(self.stage(), "waiting-owner", name)
+
+    def test_agent_instructions_never_auto_merge(self) -> None:
+        self.assert_held_in_release_mode("pkg/CLAUDE.md")
+
+    def test_editor_command_files_never_auto_merge(self) -> None:
+        self.assert_held_in_release_mode(".claude/commands/feature.md")
+
+    def test_role_files_never_auto_merge(self) -> None:
+        self.assert_held_in_release_mode("docs/agent-ecosystem/roles/reviewer.md")
+
+    def test_non_ascii_secret_file_never_auto_merges(self) -> None:
+        self.assert_held_in_release_mode("\u043a\u043b\u044e\u0447.pem")
+
+    def test_reviewer_can_raise_the_risk(self) -> None:
+        self.to_build()
+        self.build()
+        self.ok(self.jobs()[0], {**APPROVE, "risk": "High"})
+        self.assertEqual(self.state()["tasks"]["TASK-001"]["risk"], "High")
+        self.assertEqual([j["id"] for j in self.jobs()], ["TASK-001:security"])
+
+    def test_reviewer_is_told_when_test_definitions_changed(self) -> None:
+        self.to_build()
+        self.build(name="conftest.py")
+        self.assertEqual(self.jobs()[0]["context"]["gate_files_changed"], ["conftest.py"])
+
+    def test_local_merge_never_moves_the_branch_backwards(self) -> None:
+        import feature_git
+
+        self.git("checkout", "-q", "-b", "side")
+        self.git("commit", "-q", "--allow-empty", "-m", "side")
+        side = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "dev")
+        self.git("commit", "-q", "--allow-empty", "-m", "newer")
+        newer = self.git("rev-parse", "dev")
+        self.git("checkout", "-q", "main")
+        with self.assertRaises(feature_git.MergeBlocked):
+            feature_git.merge_local(self.root, "side", side, "dev")
+        self.assertEqual(self.git("rev-parse", "dev"), newer)
+
+    def test_task_numbers_skip_existing_branches(self) -> None:
+        self.git("branch", "task/TASK-005")
+        self.to_build()
+        self.assertIn("TASK-006", self.state()["tasks"])
 
 
 if __name__ == "__main__":

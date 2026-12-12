@@ -11,6 +11,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+    import msvcrt
+
 
 class StateError(Exception):
     pass
@@ -44,28 +50,31 @@ def state_dir(root: Path) -> Path:
     return path
 
 
-@contextlib.contextmanager
-def locked(root: Path, name: str = "state", stale_seconds: float = 120.0, wait: float = 30.0) -> Iterator[None]:
-    lock = state_dir(root) / f".{name}.lock"
-    deadline = time.monotonic() + wait
-    while True:
-        try:
-            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-            break
-        except FileExistsError:
-            try:
-                if time.time() - lock.stat().st_mtime > stale_seconds:
-                    lock.unlink()
-                    continue
-            except FileNotFoundError:
-                continue
-            if time.monotonic() > deadline:
-                raise StateError(f"another feature command holds the {name} lock ({lock})") from None
-            time.sleep(0.05)
+def _try_lock(fd: int) -> bool:
     try:
+        if fcntl:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:  # Windows
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    except OSError:
+        return False
+    return True
+
+
+@contextlib.contextmanager
+def locked(root: Path, name: str = "state", wait: float = 30.0) -> Iterator[None]:
+    """An operating-system lock: it is freed even if the holder is killed."""
+    lock = state_dir(root) / f".{name}.lock"
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR)
+    try:
+        deadline = time.monotonic() + wait
+        while not _try_lock(fd):
+            if time.monotonic() > deadline:
+                raise StateError(f"another feature command holds the {name} lock ({lock})")
+            time.sleep(0.05)
         yield
     finally:
-        lock.unlink(missing_ok=True)
+        os.close(fd)
 
 
 def load_feature(root: Path, fid: str) -> dict:

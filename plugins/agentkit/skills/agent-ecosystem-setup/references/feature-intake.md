@@ -22,6 +22,8 @@ Requests can be vague. Clarifying them is the PM's job.
 | `feature status` | anyone | where everything is |
 | `feature approve <TASK>` | **owner, in a terminal** | allow a held task to merge |
 | `feature override <FEAT> build --reason "..."` | **owner, in a terminal** | overrule a refusal |
+| `feature retry <TASK>` | **owner, in a terminal** | try a stopped task again |
+| `feature next --resume` | session | take over jobs from a session that stopped |
 
 Limits: the script cannot prove that review and code came from different agents. It deploys nothing and never touches the default branch. State lives in `.agentkit/features/` on one machine; briefs, task files and discussions are left uncommitted in the main checkout.
 

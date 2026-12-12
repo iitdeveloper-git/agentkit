@@ -8,7 +8,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from feature_config import Config
+from feature_config import ENFORCEMENT_NAMES, Config
 from feature_state import StateError, exclude_from_git
 
 GATE_TIMEOUT = 30 * 60
@@ -94,6 +94,8 @@ def integration_ref(root: Path, cfg: Config) -> str:
 
 def may_auto_merge(cfg: Config, risk: str, changed_files: list[str]) -> bool:
     for path in (f.lower() for f in changed_files):
+        if path.rsplit("/", 1)[-1] in ENFORCEMENT_NAMES:
+            return False
         for guarded in (g.lower() for g in cfg.enforcement_paths):
             if path == guarded or (guarded.endswith("/") and path.startswith(guarded)):
                 return False
@@ -105,7 +107,18 @@ def may_auto_merge(cfg: Config, risk: str, changed_files: list[str]) -> bool:
 
 
 def changed_files(worktree: Path, base: str) -> list[str]:
-    return git(worktree, "diff", "--name-only", "--no-renames", f"{base}...HEAD").stdout.splitlines()
+    # -z: otherwise git quotes non-ASCII names and the path guards would miss them
+    out = git(worktree, "diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD").stdout
+    return [name for name in out.split("\0") if name]
+
+
+# Files that can change what the project's own test or lint command does.
+GATE_FILES = ("package.json", "makefile", "conftest.py", "pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg",
+              "noxfile.py", "jest.config.js", "jest.config.ts", "vitest.config.ts", "cargo.toml", "go.mod")
+
+
+def gate_files(worktree: Path, base: str) -> list[str]:
+    return [f for f in changed_files(worktree, base) if f.rsplit("/", 1)[-1].lower() in GATE_FILES]
 
 
 def is_ancestor(cwd: Path, old: str, new: str) -> bool:
@@ -141,6 +154,8 @@ def merge_local(root: Path, branch: str, commit: str, integration: str) -> None:
             raise MergeBlocked(f"commit or move your own changes in {checkout}: {res.stderr.strip()[:300]}")
         return
     old = git(root, "rev-parse", f"refs/heads/{integration}").stdout.strip()
+    if not is_ancestor(root, old, commit):
+        raise MergeBlocked(f"{integration} moved; the task will be updated first")
     git(root, "update-ref", "-m", f"feature: merge {branch}", f"refs/heads/{integration}", commit, old)
 
 
@@ -153,17 +168,19 @@ def _gh(worktree: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 def merge_pull_request(worktree: Path, branch: str, commit: str, integration: str, title: str) -> str:
     """Returns 'merged' or 'failed'; raises MergeBlocked while checks are pending."""
-    view = _gh(worktree, "pr", "view", branch, "--json", "state,statusCheckRollup")
+    git(worktree, "push", "origin", branch)  # before reading: results must be for what we would merge
+    view = _gh(worktree, "pr", "view", branch, "--json", "state,headRefOid,statusCheckRollup")
     if view.returncode != 0:
-        git(worktree, "push", "origin", branch)
         made = _gh(worktree, "pr", "create", "--base", integration, "--head", branch, "--title", title,
                    "--body", "Opened by the feature engine after its gate, review and test passed.")
         if made.returncode != 0:
             raise MergeBlocked(f"could not open the pull request: {made.stderr.strip()[:300]}")
         raise MergeBlocked("pull request opened; waiting for its checks")
-    git(worktree, "push", "origin", branch)
     data = json.loads(view.stdout)
+    if data.get("headRefOid") != commit:
+        raise MergeBlocked("waiting for the pull request to show the latest commit")
     if data.get("state") == "MERGED":
+        git(worktree, "fetch", "origin", integration)
         return "merged"
     if data.get("state") != "OPEN":
         raise MergeBlocked(f"the pull request is {data.get('state')}; reopen it or merge by hand")

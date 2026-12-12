@@ -231,7 +231,7 @@ After setup, in Claude Code:
 /feature Customers want delivery reports on WhatsApp
 ```
 
-The product manager decides whether to build it. If yes, the team designs it, builds independent tasks in parallel, runs your tests, reviews and tests each change, and merges what your autonomy settings allow into `dev`. You approve what is held back with `feature approve`. It does not deploy and never touches `main`; your session must stay open (a stopped run resumes on the same machine).
+The product manager decides whether to build it. If yes, the team designs it, builds independent tasks in parallel, runs your tests, reviews and tests each change, and merges what your autonomy settings allow into `dev`. You approve what is held back with `feature approve`. Claude Code asks permission to run the engine script, your tests and `git commit`; in a non-interactive run it stops unless you have allowed them. The terminal check on owner commands guards against mistakes, not against a hostile agent with a shell. It does not deploy and never touches `main`; your session must stay open (a stopped run resumes on the same machine).
 
 ---
 

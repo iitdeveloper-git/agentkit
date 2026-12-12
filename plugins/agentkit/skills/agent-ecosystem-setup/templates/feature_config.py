@@ -16,7 +16,11 @@ OPTIONAL_ROLES = ("cto", "market-analyst", "sales-marketing", "ui-ux-designer", 
 ENFORCEMENT_PATHS = (
     "scripts/agents/", ".git/hooks/", ".agents/hooks.json", ".claude/settings.json",
     ".github/workflows/", ".github/CODEOWNERS", "AGENTS.md", "ecosystem.yaml",
+    # what tells agents how to behave
+    ".claude/", ".cursor/", ".agents/", ".husky/", "docs/agent-ecosystem/roles/", "docs/agent-ecosystem/coaching/",
 )
+# Matched by file name in any folder.
+ENFORCEMENT_NAMES = ("agents.md", "claude.md", "gemini.md", ".cursorrules")
 # Files that look like secrets always wait for the owner.
 PROTECTED_PATHS = (".env", ".env.*", "*/.env", "*/.env.*", "secrets/*", "*/secrets/*", "*.pem", "*.key")
 
@@ -155,9 +159,15 @@ def load_config(root: Path) -> Config:
     extra = guardrails.get("enforcement_paths")
     secrets = guardrails.get("protected_paths")
 
+    integration = str(project.get("integration_branch") or "dev")
+    default = str(project.get("default_branch") or "main")
+    if integration in (default, "main", "master"):
+        raise ConfigError(f"ecosystem.yaml: project.integration_branch is '{integration}'; the engine never merges "
+                          "into the default branch, so set a separate one such as 'dev'")
+
     return Config(
-        integration_branch=str(project.get("integration_branch") or "dev"),
-        default_branch=str(project.get("default_branch") or "main"),
+        integration_branch=integration,
+        default_branch=default,
         test_cmd=str(commands.get("test") or ""),
         lint_cmd=str(commands.get("lint") or ""),
         typecheck_cmd=str(commands.get("typecheck") or ""),

@@ -1,6 +1,6 @@
 # Sending mistakes to the Console: design
 
-Status: **draft, awaiting owner approval**. Date: 2026-12-13. Spans two repos: agentkit (plugin) and agentkit-console.
+Status: **approved and implemented** (agentkit-console#4, agentkit #23). Date: 2026-12-13. Spans two repos: agentkit (plugin) and agentkit-console.
 
 ## Intent
 Mistakes are logged on each machine (`logs/mistakes.jsonl`, outbox table `mistakes`, shipped in v1.3.2) but never leave it, so the hosted Console shows "Mistakes: 0" for every agent and cannot drive the coaching and circuit-breaker views.

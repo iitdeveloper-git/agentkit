@@ -1,6 +1,6 @@
 # Connecting the CEO inbox to `/feature`: design
 
-Status: **draft, awaiting owner approval**. Date: 2026-12-13.
+Status: **approved and implemented** (PR #24, v1.3.4). Date: 2026-12-13. Open question 2 was settled: the Console lists newest first, so `--next` takes the oldest.
 
 ## Intent
 The CEO writes a requirement in the Console inbox. A session in the project picks it up, the AI

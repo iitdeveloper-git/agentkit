@@ -22,6 +22,12 @@ import feature_config as fc  # noqa: E402
 PASSING_TEST = "python3 -c \"import pathlib,sys; sys.exit(pathlib.Path('BROKEN').exists())\""
 
 
+INTAKE = {"problem": "p", "user": "u", "metric": "m", "questions": []}
+RESEARCH = {"findings": "competitors have it [assumption]", "sources": []}
+BUILD_IT = {"verdict": "BUILD", "rice": {"r": 5, "i": 2, "c": 0.8, "e": 2}, "reason": "demand", "alternative": ""}
+DESIGN = {"spec_path": "docs/spec.md", "premortem": "could be slow"}
+
+
 class Repo(unittest.TestCase):
     """A temporary project with the engine installed, on branch `dev`."""
 
@@ -78,6 +84,45 @@ class Repo(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         return res.stdout
 
+    # ----- driving helpers -----
+    def jobs(self) -> list[dict]:
+        return json.loads(self.cli("next"))
+
+    def job(self, job_id: str) -> dict:
+        for j in self.jobs():
+            if j["id"] == job_id:
+                return j
+        self.fail(f"no job {job_id}")
+
+    def submit(self, job: dict, result: dict) -> subprocess.CompletedProcess[str]:
+        path = self.root / ".agentkit" / "result.json"
+        path.write_text(json.dumps(result))
+        return self.run_cli("submit", job["id"], "--claim", job["claim"], "--result", str(path))
+
+    def ok(self, job: dict, result: dict) -> None:
+        res = self.submit(job, result)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def state(self, fid: str = "FEAT-001") -> dict:
+        return json.loads((self.root / ".agentkit" / "features" / f"{fid}.json").read_text())
+
+    def to_research(self, request: str = "Delivery reports") -> None:
+        self.cli("new", request)
+        self.ok(self.jobs()[0], INTAKE)
+
+    def to_decision(self) -> None:
+        self.to_research()
+        for j in self.jobs():
+            self.ok(j, RESEARCH)
+
+    def to_plan(self) -> None:
+        self.to_decision()
+        self.ok(self.jobs()[0], BUILD_IT)
+        (self.root / "docs").mkdir(exist_ok=True)
+        (self.root / "docs" / "spec.md").write_text("# spec")
+        for j in self.jobs():
+            self.ok(j, DESIGN if j["role"] == "architect" else {"findings": "none blocking"})
+
 
 class ConfigAndState(Repo):
     def test_load_config_reads_template(self) -> None:
@@ -112,6 +157,102 @@ class ConfigAndState(Repo):
         res = self.run_cli("status")
         self.assertEqual(res.returncode, 1)
         self.assertIn("FEAT-001", res.stderr)
+
+
+class Steps(Repo):
+    def test_first_job_is_intake(self) -> None:
+        self.cli("new", "Delivery reports")
+        jobs = self.jobs()
+        self.assertEqual([(j["id"], j["role"]) for j in jobs], [("FEAT-001:intake", "product-manager")])
+        self.assertEqual(jobs[0]["context"]["request"], "Delivery reports")
+        self.assertIn("docs/agent-ecosystem/coaching/product-manager.md", jobs[0]["reads"])
+
+    def test_cannot_submit_later_step(self) -> None:
+        self.cli("new", "x")
+        job = self.jobs()[0]
+        res = self.submit({**job, "id": "FEAT-001:decision"}, BUILD_IT)
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(self.state()["stage"], "intake")
+
+    def test_questions_pause_until_answer(self) -> None:
+        self.cli("new", "x")
+        self.ok(self.jobs()[0], {**INTAKE, "questions": ["Which channel?"]})
+        self.assertEqual(self.jobs(), [])
+        self.assertIn("Which channel?", self.cli("status"))
+        self.cli("answer", "FEAT-001", "WhatsApp")
+        self.assertEqual(self.jobs()[0]["context"]["answers"], ["WhatsApp"])
+
+    def test_research_jobs_are_parallel(self) -> None:
+        self.to_research()
+        self.assertEqual(sorted(j["role"] for j in self.jobs()), ["cto", "market-analyst", "sales-marketing"])
+
+    def test_claimed_job_not_offered_twice(self) -> None:
+        self.cli("new", "x")
+        self.assertEqual(len(self.jobs()), 1)
+        self.assertEqual(self.jobs(), [])
+
+    def test_expired_claim_is_reoffered_and_old_claim_refused(self) -> None:
+        self.cli("new", "x")
+        old = self.jobs()[0]
+        state = self.state()
+        state["claims"][old["id"]]["expires"] = 0
+        (self.root / ".agentkit" / "features" / "FEAT-001.json").write_text(json.dumps(state))
+        new = self.jobs()[0]
+        self.assertNotEqual(new["claim"], old["claim"])
+        self.assertEqual(self.submit(old, INTAKE).returncode, 1)
+        self.ok(new, INTAKE)
+
+    def test_incomplete_result_is_refused(self) -> None:
+        self.cli("new", "x")
+        res = self.submit(self.jobs()[0], {"problem": "p"})
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("user", res.stderr)
+
+    def test_reject_requires_alternative_and_ends_run(self) -> None:
+        self.to_decision()
+        job = self.jobs()[0]
+        reject = {**BUILD_IT, "verdict": "REJECT"}
+        self.assertEqual(self.submit(job, reject).returncode, 1)
+        self.ok(job, {**reject, "alternative": "use the export button"})
+        self.assertEqual(self.state()["status"], "ended")
+        self.assertEqual(self.jobs(), [])
+        self.assertIn("use the export button", self.cli("status"))
+
+    def test_needs_info_asks_again_after_answer(self) -> None:
+        self.to_decision()
+        self.ok(self.jobs()[0], {**BUILD_IT, "verdict": "NEEDS_INFO", "reason": "who pays?"})
+        self.cli("answer", "FEAT-001", "the customer")
+        self.assertEqual(self.jobs()[0]["id"], "FEAT-001:decision")
+
+    def test_override_needs_terminal(self) -> None:
+        self.to_decision()
+        self.ok(self.jobs()[0], {**BUILD_IT, "verdict": "LATER"})
+        res = self.run_cli("override", "FEAT-001", "build", "--reason", "customer asked")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("terminal", res.stderr)
+        self.assertEqual(self.state()["status"], "ended")
+
+    def test_override_continues_to_design_and_is_recorded(self) -> None:
+        import feature_steps
+
+        self.to_decision()
+        self.ok(self.jobs()[0], {**BUILD_IT, "verdict": "LATER"})
+        feature_steps.override(self.root, "FEAT-001", "customer asked")
+        self.assertEqual(sorted(j["role"] for j in self.jobs()), ["architect", "security", "ui-ux-designer"])
+        self.assertIn("customer asked", (self.root / "docs" / "agent-ecosystem" / "decisions.md").read_text())
+
+    def test_disabled_role_is_skipped(self) -> None:
+        self.configure(("ui-ux-designer, ", ""), ("reviewer, tester, security, ", ""))
+        self.to_decision()
+        self.ok(self.jobs()[0], BUILD_IT)
+        self.assertEqual(sorted(j["role"] for j in self.jobs()), ["architect", "security"])
+
+    def test_design_needs_a_real_spec_file(self) -> None:
+        self.to_decision()
+        self.ok(self.jobs()[0], BUILD_IT)
+        architect = next(j for j in self.jobs() if j["role"] == "architect")
+        self.assertEqual(self.submit(architect, DESIGN).returncode, 1)
+        self.assertEqual(self.submit(architect, {**DESIGN, "spec_path": "/etc/hosts"}).returncode, 1)
 
 
 if __name__ == "__main__":

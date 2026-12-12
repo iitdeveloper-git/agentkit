@@ -1,0 +1,210 @@
+"""Step order, result validation and job claims for the feature engine."""
+
+from __future__ import annotations
+
+import time
+import uuid
+from pathlib import Path
+
+from feature_config import Config, load_config
+import feature_state as fs
+
+CLAIM_SECONDS = 120 * 60
+
+# stage -> roles that each submit once; the stage ends when all enabled roles have.
+STAGE_ROLES = {
+    "intake": ("product-manager",),
+    "research": ("market-analyst", "sales-marketing", "cto"),
+    "decision": ("product-manager",),
+    "design": ("architect", "security", "ui-ux-designer"),
+    "plan": ("manager",),
+}
+NEXT_STAGE = {"intake": "research", "research": "decision", "decision": "design", "design": "plan", "plan": "build"}
+VERDICTS = ("BUILD", "LATER", "REJECT", "NEEDS_INFO")
+
+
+class Rejected(Exception):
+    pass
+
+
+def result_schema(stage: str, role: str) -> dict:
+    """field -> short description of the accepted value."""
+    if stage == "intake":
+        return {"problem": "text", "user": "text", "metric": "text",
+                "questions": "list of at most 3 questions for the CEO (may be empty)"}
+    if stage == "research":
+        return {"findings": "text; cite sources or mark [assumption]", "sources": "list of links (may be empty)"}
+    if stage == "decision":
+        return {"verdict": " | ".join(VERDICTS), "rice": "object with numbers r, i, c, e", "reason": "text",
+                "alternative": "text; required for REJECT"}
+    if stage == "design" and role == "architect":
+        return {"spec_path": "path of the spec file inside the repository", "premortem": "text"}
+    return {"findings": "text"}
+
+
+def _text(result: dict, key: str) -> str:
+    value = result.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise Rejected(f"'{key}' must be non-empty text")
+    return value.strip()
+
+
+def _texts(result: dict, key: str, limit: int | None = None) -> list[str]:
+    value = result.get(key)
+    if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+        raise Rejected(f"'{key}' must be a list of non-empty texts")
+    if limit is not None and len(value) > limit:
+        raise Rejected(f"'{key}' allows at most {limit} items")
+    return value
+
+
+def validate(root: Path, stage: str, role: str, result: object) -> dict:
+    if not isinstance(result, dict):
+        raise Rejected("the result must be a JSON object")
+    missing = [k for k in result_schema(stage, role) if k not in result]
+    if missing:
+        raise Rejected(f"the result is missing: {', '.join(missing)}")
+    if stage == "intake":
+        for key in ("problem", "user", "metric"):
+            _text(result, key)
+        _texts(result, "questions", limit=3)
+    elif stage == "research":
+        _text(result, "findings")
+        _texts(result, "sources")
+    elif stage == "decision":
+        if result["verdict"] not in VERDICTS:
+            raise Rejected(f"'verdict' must be one of {', '.join(VERDICTS)}")
+        rice = result["rice"]
+        if not isinstance(rice, dict) or not all(isinstance(rice.get(k), (int, float)) for k in "rice"):
+            raise Rejected("'rice' needs numbers r, i, c and e")
+        _text(result, "reason")
+        if result["verdict"] == "REJECT":
+            _text(result, "alternative")
+    elif stage == "design" and role == "architect":
+        spec = (root / _text(result, "spec_path")).resolve()
+        if not spec.is_relative_to(root) or not spec.is_file():
+            raise Rejected("'spec_path' must be an existing file inside the repository")
+        _text(result, "premortem")
+    else:
+        _text(result, "findings")
+    return result
+
+
+def job_key(stage: str, role: str) -> str:
+    return f"{stage}.{role}" if len(STAGE_ROLES[stage]) > 1 else stage
+
+
+def stage_roles(cfg: Config, stage: str) -> list[str]:
+    return [r for r in STAGE_ROLES[stage] if r in cfg.roles]
+
+
+def make_job(state: dict, job_id: str, step: str, role: str, schema: dict, context: dict) -> dict:
+    claim = uuid.uuid4().hex[:12]
+    state["claims"][job_id] = {"claim": claim, "expires": time.time() + CLAIM_SECONDS}
+    return {
+        "id": job_id, "claim": claim, "step": step, "role": role, "result_schema": schema, "context": context,
+        "reads": [f"docs/agent-ecosystem/roles/{role}.md", f"docs/agent-ecosystem/coaching/{role}.md"],
+    }
+
+
+def claimed(state: dict, job_id: str) -> bool:
+    entry = state["claims"].get(job_id)
+    return bool(entry) and entry["expires"] > time.time()
+
+
+def check_claim(state: dict, job_id: str, claim: str) -> None:
+    entry = state["claims"].get(job_id)
+    if not entry or entry["claim"] != claim:
+        raise Rejected(f"{job_id}: this claim is not current; ask for the job again with 'feature next'")
+
+
+def feature_jobs(cfg: Config, state: dict) -> list[dict]:
+    stage = state["stage"]
+    if state["status"] != "running" or stage not in STAGE_ROLES:
+        return []
+    context = {k: state[k] for k in ("request", "questions", "answers", "results")}
+    jobs = []
+    for role in stage_roles(cfg, stage):
+        key = job_key(stage, role)
+        job_id = f"{state['id']}:{key}"
+        if key in state["results"] or claimed(state, job_id):
+            continue
+        jobs.append(make_job(state, job_id, stage, role, result_schema(stage, role), context))
+    return jobs
+
+
+def ready_jobs(root: Path) -> list[dict]:
+    cfg = load_config(root)
+    jobs: list[dict] = []
+    with fs.locked(root):
+        for state in fs.all_features(root):
+            found = feature_jobs(cfg, state)
+            if found:
+                fs.save_feature(root, state)
+                jobs.extend(found)
+    return jobs
+
+
+def _apply(state: dict, cfg: Config, stage: str, role: str, result: dict) -> None:
+    state["results"][job_key(stage, role)] = result
+    if stage == "intake" and result["questions"]:
+        state.update(status="waiting-ceo", questions=result["questions"], note="; ".join(result["questions"]))
+        return
+    if stage == "decision" and result["verdict"] != "BUILD":
+        if result["verdict"] == "NEEDS_INFO":
+            state.update(status="waiting-ceo", questions=[result["reason"]], note=result["reason"])
+        else:
+            note = f"{result['verdict']}: {result['reason']}"
+            if result.get("alternative"):
+                note += f" | instead: {result['alternative']}"
+            state.update(status="ended", note=note)
+        return
+    if all(job_key(stage, r) in state["results"] for r in stage_roles(cfg, stage)):
+        state["stage"] = NEXT_STAGE[stage]
+
+
+def submit(root: Path, job_id: str, claim: str, result: object) -> None:
+    cfg = load_config(root)
+    fid, _, key = job_id.partition(":")
+    stage, _, role = key.partition(".")
+    with fs.locked(root):
+        state = fs.load_feature(root, fid)
+        if state["status"] != "running" or stage != state["stage"] or stage not in STAGE_ROLES:
+            raise Rejected(f"{job_id} is not the current step of {fid}")
+        role = role or STAGE_ROLES[stage][0]
+        if role not in stage_roles(cfg, stage) or job_key(stage, role) != key:
+            raise Rejected(f"{job_id} is not a job of this project")
+        check_claim(state, job_id, claim)
+        _apply(state, cfg, stage, role, validate(root, stage, role, result))
+        del state["claims"][job_id]
+        fs.save_feature(root, state)
+
+
+def answer(root: Path, fid: str, text: str) -> None:
+    load_config(root)
+    with fs.locked(root):
+        state = fs.load_feature(root, fid)
+        if state["status"] != "waiting-ceo":
+            raise Rejected(f"{fid} is not waiting for an answer")
+        state["answers"].append(text)
+        state.update(status="running", note="")
+        if state["stage"] == "intake":
+            state["stage"] = "research"
+        else:
+            state["results"].pop("decision", None)
+        fs.save_feature(root, state)
+
+
+def override(root: Path, fid: str, reason: str) -> None:
+    """CEO overrules a PM verdict. The CLI only allows this from a terminal."""
+    with fs.locked(root):
+        state = fs.load_feature(root, fid)
+        verdict = state["results"].get("decision", {}).get("verdict")
+        if state["stage"] != "decision" or verdict in (None, "BUILD"):
+            raise Rejected(f"{fid} has no refusal to overrule")
+        state.update(status="running", stage="design", note="")
+        fs.save_feature(root, state)
+    decisions = root / "docs" / "agent-ecosystem" / "decisions.md"
+    decisions.parent.mkdir(parents=True, exist_ok=True)
+    with decisions.open("a", encoding="utf-8") as fh:
+        fh.write(f"\n## {fs.now()[:10]} {fid}: CEO override of {verdict} to BUILD\n\n- Reason: {reason}\n")

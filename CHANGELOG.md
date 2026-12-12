@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.3.2 — 2026-12-13
+- **Subagent attribution (`templates/log_event.py`):** hook events fired inside a subagent now carry that subagent's role (from the hook's `agent_type`) instead of `orchestrator`/`unknown`. An explicit `AGENT_ROLE` still wins, and the main session is unchanged.
+- **Mistake ledger (`templates/log_mistake.py`, installed as `scripts/agents/log-mistake`):** shipped with AgentKit for the first time. It writes `logs/mistakes.jsonl` and the local outbox, redacts secrets, prints the repeat-mistake and circuit-breaker notices, warns (not silently) if the outbox write fails, and `--reconcile-jsonl` copies ledger rows the outbox missed. Sending mistakes to the Console needs a Console endpoint that does not exist yet.
+- Existing repos: re-run `scaffold.sh --upgrade` to get both files.
+
 ## v1.3.1 — 2026-12-12
 - **Host-project lint:** the Python scripts copied into a repo now opt out of its ruff and flake8 checks and formatting, so installing them no longer fails that repo's CI. A repo that installed the 1.3.0 engine must replace those files by hand: setup never overwrites.
 

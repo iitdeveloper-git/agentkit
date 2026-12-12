@@ -480,5 +480,123 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual([c[0] for c in calls], ["GET", "POST", "POST"])
 
 
+class SubagentAttributionTests(unittest.TestCase):
+    """Hook payloads from inside a subagent name it (agent_type); the logger must use that."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("AGENT_")}
+        self.env["AGENTKIT_DISABLE_BG"] = "1"
+
+    def hook(self, payload: dict, **env: str) -> dict:
+        subprocess.run([sys.executable, str(TEMPLATES / "log_event.py"), "--from-hook"], input=json.dumps(payload),
+                       text=True, cwd=str(self.root), env={**self.env, **env}, check=True)
+        lines = (self.root / "logs" / "events.jsonl").read_text().splitlines()
+        return json.loads(lines[-1])
+
+    def post(self, **extra: str) -> dict:
+        return {"hook_event_name": "PostToolUse", "session_id": "main-sess", "tool_name": "Bash", **extra}
+
+    def test_subagent_events_carry_its_role(self) -> None:
+        ev = self.hook(self.post(agent_id="a1", agent_type="Builder"))
+        self.assertEqual(ev["agent"], "builder")
+
+    def test_main_session_stays_orchestrator(self) -> None:
+        self.assertEqual(self.hook(self.post())["agent"], "orchestrator")
+
+    def test_subagent_does_not_relabel_the_main_session(self) -> None:
+        self.hook(self.post(agent_id="a1", agent_type="builder"))
+        self.assertEqual(self.hook(self.post())["agent"], "orchestrator")
+
+    def test_explicit_role_beats_the_payload(self) -> None:
+        ev = self.hook(self.post(agent_id="a1", agent_type="builder"), AGENT_ROLE="reviewer")
+        self.assertEqual(ev["agent"], "reviewer")
+
+    def test_blank_or_odd_agent_type_is_ignored(self) -> None:
+        for bad in ("", "   ", 7, None, "x" * 80, "has space/slash"):
+            self.assertEqual(self.hook(self.post(agent_id="a1", agent_type=bad))["agent"], "orchestrator", repr(bad))
+
+    def test_subagent_stop_is_attributed(self) -> None:
+        ev = self.hook({"hook_event_name": "SubagentStop", "session_id": "main-sess", "agent_id": "a1",
+                        "agent_type": "tester"})
+        self.assertEqual((ev["agent"], ev["event_type"]), ("tester", "hook_subagentstop"))
+
+
+class LogMistakeTests(unittest.TestCase):
+    SCRIPT = TEMPLATES / "log_mistake.py"
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve() / "my-app"
+        self.root.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("AGENT_")}
+
+    def run_script(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, "-B", str(self.SCRIPT), *args], cwd=str(self.root),
+                              env={**self.env, **env}, capture_output=True, text=True)
+
+    def log(self, category: str = "wrong-contract", **env: str) -> subprocess.CompletedProcess[str]:
+        return self.run_script("--category", category, "--caught-by", "reviewer", "--description", "bad signature",
+                               "--agent", "builder", "--task", "TASK-1", **env)
+
+    def rows(self) -> list[tuple]:
+        db = sqlite3.connect(self.root / ".agentkit" / "state.db")
+        self.addCleanup(db.close)
+        return db.execute("select agent, repo, category, synced from mistakes order by ts").fetchall()
+
+    def test_writes_ledger_and_database(self) -> None:
+        res = self.log()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        ledger = [json.loads(x) for x in (self.root / "logs" / "mistakes.jsonl").read_text().splitlines()]
+        self.assertEqual((ledger[0]["agent"], ledger[0]["task"], ledger[0]["schema_version"]), ("builder", "TASK-1", "1.0"))
+        self.assertEqual(self.rows(), [("builder", "my-app", "wrong-contract", 0)])
+
+    def test_secrets_are_redacted(self) -> None:
+        self.run_script("--category", "security", "--caught-by", "owner", "--agent", "builder",
+                        "--description", "committed token=abcdef123456789 by mistake")
+        text = (self.root / "logs" / "mistakes.jsonl").read_text()
+        self.assertNotIn("abcdef123456789", text)
+
+    def test_unknown_category_is_refused(self) -> None:
+        res = self.log("made-up")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse((self.root / "logs" / "mistakes.jsonl").exists())
+
+    def test_repeat_prints_cto_and_circuit_breaker_notices(self) -> None:
+        self.log()
+        out = self.log().stdout
+        self.assertIn("CTO ACTION REQUIRED", out)
+        self.assertIn("CIRCUIT BREAKER", out)
+
+    def test_no_project_name_is_hardcoded(self) -> None:
+        text = self.SCRIPT.read_text().lower()
+        for word in ("sendrin", "antigravity", "iitdeveloper"):
+            self.assertNotIn(word, text)
+
+    def test_reconcile_backfills_missing_database_rows(self) -> None:
+        self.log()
+        ledger = self.root / "logs" / "mistakes.jsonl"
+        extra = {"schema_version": "1.0", "mistake_id": "old-1", "ts": "2026-12-01T00:00:00Z", "repo": "my-app",
+                 "agent": "tester", "category": "regression", "severity": "low", "caught_by": "ci", "description": "d"}
+        with ledger.open("a") as fh:
+            fh.write(json.dumps(extra) + "\n")
+        self.assertEqual(self.run_script("--reconcile-jsonl").returncode, 0)
+        self.assertEqual(len(self.rows()), 2)
+        self.run_script("--reconcile-jsonl")
+        self.assertEqual(len(self.rows()), 2)
+
+    def test_database_failure_is_reported_not_silent(self) -> None:
+        (self.root / ".agentkit").write_text("a file where the folder should be")
+        res = self.log()
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("warning", res.stderr)
+        self.assertTrue((self.root / "logs" / "mistakes.jsonl").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

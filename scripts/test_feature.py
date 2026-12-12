@@ -702,6 +702,18 @@ class Scaffold(Repo):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertNotIn("warning", res.stderr)
 
+    def test_scaffold_installs_a_working_log_mistake(self) -> None:
+        project = self.project()
+        self.scaffold(project)
+        script = project / "scripts" / "agents" / "log-mistake"
+        self.assertTrue(os.access(script, os.X_OK))
+        res = subprocess.run([str(script), "--category", "regression", "--caught-by", "ci", "--description", "d",
+                              "--agent", "builder"], cwd=project, env=self.env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((project / "logs" / "mistakes.jsonl").is_file())
+        self.assertTrue((project / ".agentkit" / "state.db").is_file())
+        self.assertFalse(list(project.rglob("__pycache__")))
+
     def test_scaffold_skips_the_whole_engine_on_a_clash(self) -> None:
         project = self.project()
         (project / "scripts" / "agents").mkdir(parents=True)

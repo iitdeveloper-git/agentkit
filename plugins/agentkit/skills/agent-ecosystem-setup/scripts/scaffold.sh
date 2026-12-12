@@ -67,6 +67,7 @@ if ((UPGRADE)); then
   cp_upgrade "$SKILL_DIR/templates/feature.py" scripts/agents/feature 1
   cp_upgrade "$SKILL_DIR/templates/log_event.py" scripts/agents/log-event 1
   cp_upgrade "$SKILL_DIR/templates/console_inbox.py" scripts/agents/console-inbox 1
+  cp_upgrade "$SKILL_DIR/templates/log_mistake.py" scripts/agents/log-mistake 1
   cp_upgrade "$SKILL_DIR/templates/feature-command.md" .claude/commands/feature.md 0
   if [[ -f ecosystem.yaml ]]; then
     python3 - "$ROOT" "$DRY" <<'PY'
@@ -107,6 +108,7 @@ else
   for m in telemetry_outbox; do cp_safe "$SKILL_DIR/templates/$m.py" "scripts/agents/$m.py"; done
   exe "$SKILL_DIR/templates/log_event.py" scripts/agents/log-event
   exe "$SKILL_DIR/templates/console_inbox.py" scripts/agents/console-inbox
+  exe "$SKILL_DIR/templates/log_mistake.py" scripts/agents/log-mistake
   if [[ -n "$clash" ]]; then
     echo "feature engine NOT installed: these files exist and differ:$clash"
     echo "  move them (or run with --upgrade after reviewing) and run this script again"

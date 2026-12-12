@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import fcntl
+import functools
 import json
 import math
 import os
@@ -29,19 +30,92 @@ SECRET_PATTERNS = [
 ]
 
 
-def _extra_secret_patterns() -> list[re.Pattern[str]]:
-    raw = os.environ.get("AGENTKIT_EXTRA_SECRET_PATTERNS", "").strip()
-    if not raw:
-        return []
+MAX_PROJECT_PATTERNS = 20
+MAX_PATTERN_LENGTH = 200
+_REPO_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def _yaml_scalar(text: str) -> str:
+    """One YAML scalar: single-quoted, double-quoted or plain, with a trailing ' # comment' dropped."""
+    t = text.strip()
+    if t.startswith("'"):
+        out, i = "", 1
+        while i < len(t):
+            if t[i] == "'":
+                if t[i + 1:i + 2] == "'":
+                    out, i = out + "'", i + 2
+                    continue
+                return out
+            out, i = out + t[i], i + 1
+        return out
+    if t.startswith('"'):
+        end = 1
+        while end < len(t) and not (t[end] == '"' and t[end - 1] != "\\"):
+            end += 1
+        try:
+            return str(json.loads(t[:end + 1]))
+        except ValueError:
+            return t[1:end]
+    return t.split(" #", 1)[0].strip()
+
+
+def parse_project_telemetry(text: str) -> dict[str, Any]:
+    """Read telemetry.repo_id and telemetry.extra_secret_patterns from ecosystem.yaml text (stdlib, no YAML library)."""
+    repo_id, patterns = "", []
+    in_block = in_list = False
+    for raw in text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        if not raw[0].isspace():
+            in_block, in_list = raw.split(":", 1)[0].strip() == "telemetry" and ":" in raw, False
+            continue
+        if not in_block:
+            continue
+        line = raw.strip()
+        if in_list and line.startswith("- "):
+            patterns.append(_yaml_scalar(line[2:]))
+            continue
+        in_list = False
+        key, _, value = line.partition(":")
+        if key.strip() == "repo_id":
+            candidate = _yaml_scalar(value)
+            repo_id = candidate if _REPO_ID_RE.match(candidate) else ""
+        elif key.strip() == "extra_secret_patterns" and not value.split("#", 1)[0].strip():
+            in_list = True
+    return {"repo_id": repo_id, "patterns": patterns}
+
+
+@functools.lru_cache(maxsize=1)
+def project_telemetry() -> dict[str, Any]:
+    """Per-project settings from the main checkout's ecosystem.yaml; empty when absent or unreadable."""
+    try:
+        root = resolve_main_root(Path(__file__).resolve().parents[2])
+        return parse_project_telemetry((root / "ecosystem.yaml").read_text(encoding="utf-8"))
+    except Exception:
+        return {"repo_id": "", "patterns": []}
+
+
+def default_repo_id(fallback: str) -> str:
+    """AGENT_REPO, else telemetry.repo_id from ecosystem.yaml, else the given fallback (the folder name)."""
+    return os.environ.get("AGENT_REPO") or project_telemetry()["repo_id"] or fallback
+
+
+def _compile_all(items: list[str]) -> list[re.Pattern[str]]:
     out: list[re.Pattern[str]] = []
-    for item in raw.split(";;"):
-        pat = item.strip()
-        if pat:
+    for pat in items:
+        pat = pat.strip()
+        if pat and len(pat) <= MAX_PATTERN_LENGTH:
             try:
                 out.append(re.compile(pat))
             except re.error:
                 continue
     return out
+
+
+def _extra_secret_patterns() -> list[re.Pattern[str]]:
+    raw = os.environ.get("AGENTKIT_EXTRA_SECRET_PATTERNS", "").strip()
+    from_env = raw.split(";;") if raw else []
+    return _compile_all(from_env) + _compile_all(project_telemetry()["patterns"][:MAX_PROJECT_PATTERNS])
 
 
 TELEMETRY_TYPES = {"hook_pretooluse", "hook_posttooluse", "session_start", "session_stop", "subagent_stop"}

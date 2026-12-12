@@ -28,6 +28,7 @@ from telemetry_outbox import (  # noqa: E402
     flush_outbox,
     is_telemetry_type,
     load_session_roles,
+    default_repo_id,
     machine_id,
     reconcile_jsonl,
     redact,
@@ -109,7 +110,7 @@ def main() -> int:
     parser.add_argument("--event-type", default="")
     parser.add_argument("--agent", default=os.environ.get("AGENT_ROLE", "unknown"))
     parser.add_argument("--task-id", default=os.environ.get("AGENT_TASK_ID", "unassigned"))
-    parser.add_argument("--repo", default=os.environ.get("AGENT_REPO", MAIN_ROOT.name))
+    parser.add_argument("--repo", default=default_repo_id(MAIN_ROOT.name))
     parser.add_argument("--model", default=os.environ.get("AGENT_MODEL", ""))
     parser.add_argument("--runtime", default=os.environ.get("AGENT_RUNTIME", ""))
     parser.add_argument("--tool", default="")

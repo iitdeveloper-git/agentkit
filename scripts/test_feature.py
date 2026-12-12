@@ -723,6 +723,37 @@ class Scaffold(Repo):
         self.assertEqual((project / "scripts" / "agents" / "feature").read_text(), "mine too")
         self.assertIn("feature engine NOT installed", out)
 
+    def test_scaffold_unignores_feature_command(self) -> None:
+        project = self.project()
+        (project / ".gitignore").write_text(".claude/\n", encoding="utf-8")
+        out = self.scaffold(project)
+        self.assertIn("un-ignored .claude/commands/feature.md", out)
+        res_cmd = subprocess.run(["git", "check-ignore", "-q", ".claude/commands/feature.md"], cwd=project)
+        res_local = subprocess.run(["git", "check-ignore", "-q", ".claude/settings.local.json"], cwd=project)
+        self.assertEqual(res_cmd.returncode, 1)
+        self.assertEqual(res_local.returncode, 0)
+
+    def test_scaffold_upgrade_updates_engine_and_old_ecosystem_yaml(self) -> None:
+        project = self.project()
+        self.git("init", "-q", "-b", "main", cwd=project)
+        (project / "scripts" / "agents").mkdir(parents=True)
+        (project / "scripts" / "agents" / "feature").write_text("old-v1.2")
+        (project / "ecosystem.yaml").write_text("profile: full\nautonomy:\n  level: A\n", encoding="utf-8")
+        res = subprocess.run(["bash", str(SKILL / "scripts" / "scaffold.sh"), "--upgrade"],
+                             cwd=project, env=self.env, check=True, capture_output=True, text=True)
+        self.assertIn("upgraded         scripts/agents/feature", res.stdout)
+        self.assertIn("upgraded         ecosystem.yaml", res.stdout)
+        eco = (project / "ecosystem.yaml").read_text(encoding="utf-8")
+        self.assertIn("profile: full", eco)
+        self.assertIn("project:", eco)
+        self.assertIn("commands:", eco)
+        backups = list((project / ".agentkit" / "upgrade-backup").rglob("feature"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_text(), "old-v1.2")
+        feat = subprocess.run([str(project / "scripts" / "agents" / "feature"), "new", "x"],
+                              cwd=project, env=self.env, capture_output=True, text=True)
+        self.assertEqual((feat.returncode, feat.stdout.strip()), (0, "FEAT-001"), feat.stderr)
+
 
 class ReviewFindings(Repo):
     def release_mode(self) -> None:

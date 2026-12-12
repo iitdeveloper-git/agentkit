@@ -135,7 +135,8 @@ def load_config(root: Path) -> Config:
         value = data.get(name)
         if not isinstance(value, dict):
             if required or value is not None:
-                raise ConfigError(f"ecosystem.yaml: section '{name}' is missing or not a mapping")
+                hint = " (pre-v1.3.0 config? Run scaffold.sh --upgrade)" if required else ""
+                raise ConfigError(f"ecosystem.yaml: section '{name}' is missing or not a mapping{hint}")
             return {}
         return value
 

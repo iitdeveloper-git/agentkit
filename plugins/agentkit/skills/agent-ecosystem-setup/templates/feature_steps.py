@@ -7,6 +7,7 @@ import uuid
 from pathlib import Path
 
 from feature_config import Config, load_config
+import feature_records as records
 import feature_state as fs
 
 CLAIM_SECONDS = 120 * 60
@@ -21,6 +22,7 @@ STAGE_ROLES = {
 }
 NEXT_STAGE = {"intake": "research", "research": "decision", "decision": "design", "design": "plan", "plan": "build"}
 VERDICTS = ("BUILD", "LATER", "REJECT", "NEEDS_INFO")
+RISKS = ("Low", "Medium", "High")
 
 
 class Rejected(Exception):
@@ -39,6 +41,9 @@ def result_schema(stage: str, role: str) -> dict:
                 "alternative": "text; required for REJECT"}
     if stage == "design" and role == "architect":
         return {"spec_path": "path of the spec file inside the repository", "premortem": "text"}
+    if stage == "plan":
+        return {"tasks": "list of {title, risk: Low|Medium|High, depends_on: [index in this list], "
+                         "acceptance: [text]}"}
     return {"findings": "text"}
 
 
@@ -85,9 +90,44 @@ def validate(root: Path, stage: str, role: str, result: object) -> dict:
         if not spec.is_relative_to(root) or not spec.is_file():
             raise Rejected("'spec_path' must be an existing file inside the repository")
         _text(result, "premortem")
+    elif stage == "plan":
+        _validate_tasks(result["tasks"])
     else:
         _text(result, "findings")
     return result
+
+
+def _validate_tasks(tasks: object) -> None:
+    if not isinstance(tasks, list) or not tasks or not all(isinstance(t, dict) for t in tasks):
+        raise Rejected("'tasks' must be a non-empty list of objects")
+    for i, task in enumerate(tasks):
+        _text(task, "title")
+        if task.get("risk") not in RISKS:
+            raise Rejected(f"task {i}: 'risk' must be one of {', '.join(RISKS)}")
+        if not _texts(task, "acceptance"):
+            raise Rejected(f"task {i}: needs at least one acceptance criterion")
+        deps = task.get("depends_on")
+        if not isinstance(deps, list) or not all(type(d) is int and 0 <= d < len(tasks) and d != i for d in deps):
+            raise Rejected(f"task {i}: 'depends_on' must list indexes of other tasks")
+    done: set[int] = set()
+    while len(done) < len(tasks):
+        ready = {i for i, t in enumerate(tasks) if i not in done and set(t["depends_on"]) <= done}
+        if not ready:
+            raise Rejected("the task dependencies form a cycle")
+        done |= ready
+
+
+def _create_tasks(root: Path, state: dict, tasks: list[dict]) -> None:
+    first = records.next_task_number(root)
+    ids = [f"TASK-{first + i:03d}" for i in range(len(tasks))]
+    for tid, task in zip(ids, tasks):
+        entry = {
+            "title": " ".join(task["title"].split()), "risk": task["risk"], "acceptance": task["acceptance"],
+            "depends_on": [ids[d] for d in task["depends_on"]],
+            "stage": "build", "failures": 0, "commit": "", "verdicts": {}, "findings": [],
+        }
+        state["tasks"][tid] = entry
+        records.write_task(root, tid, entry, state["id"])
 
 
 def job_key(stage: str, role: str) -> str:
@@ -98,7 +138,10 @@ def stage_roles(cfg: Config, stage: str) -> list[str]:
     return [r for r in STAGE_ROLES[stage] if r in cfg.roles]
 
 
-def make_job(state: dict, job_id: str, step: str, role: str, schema: dict, context: dict) -> dict:
+def make_job(root: Path, state: dict, job_id: str, step: str, role: str, schema: dict, context: dict) -> dict:
+    ref = job_id.partition(":")[0]
+    records.log(root, role, ref, "task_assigned", summary=f"{step} started")
+    records.discuss(root, ref, role, f"started {step}")
     claim = uuid.uuid4().hex[:12]
     state["claims"][job_id] = {"claim": claim, "expires": time.time() + CLAIM_SECONDS}
     return {
@@ -118,9 +161,27 @@ def check_claim(state: dict, job_id: str, claim: str) -> None:
         raise Rejected(f"{job_id}: this claim is not current; ask for the job again with 'feature next'")
 
 
-def feature_jobs(cfg: Config, state: dict) -> list[dict]:
+def build_jobs(root: Path, cfg: Config, state: dict, free_builders: int) -> list[dict]:
+    jobs = []
+    for tid, task in state["tasks"].items():
+        job_id = f"{tid}:build"
+        if free_builders <= len(jobs) or task["stage"] != "build" or claimed(state, job_id):
+            continue
+        if any(state["tasks"][d]["stage"] != "done" for d in task["depends_on"]):
+            continue
+        records.move_task(root, tid, "in-progress")
+        context = {"task": task, "feature": state["id"], "request": state["request"]}
+        jobs.append(make_job(root, state, job_id, "build", "builder", {}, context))
+    return jobs
+
+
+def feature_jobs(root: Path, cfg: Config, state: dict, free_builders: int) -> list[dict]:
     stage = state["stage"]
-    if state["status"] != "running" or stage not in STAGE_ROLES:
+    if state["status"] != "running":
+        return []
+    if stage == "build":
+        return build_jobs(root, cfg, state, free_builders)
+    if stage not in STAGE_ROLES:
         return []
     context = {k: state[k] for k in ("request", "questions", "answers", "results")}
     jobs = []
@@ -129,7 +190,7 @@ def feature_jobs(cfg: Config, state: dict) -> list[dict]:
         job_id = f"{state['id']}:{key}"
         if key in state["results"] or claimed(state, job_id):
             continue
-        jobs.append(make_job(state, job_id, stage, role, result_schema(stage, role), context))
+        jobs.append(make_job(root, state, job_id, stage, role, result_schema(stage, role), context))
     return jobs
 
 
@@ -137,10 +198,13 @@ def ready_jobs(root: Path) -> list[dict]:
     cfg = load_config(root)
     jobs: list[dict] = []
     with fs.locked(root):
-        for state in fs.all_features(root):
-            found = feature_jobs(cfg, state)
+        states = fs.all_features(root)
+        building = sum(1 for s in states for job_id in s["claims"] if job_id.endswith(":build") and claimed(s, job_id))
+        for state in states:
+            found = feature_jobs(root, cfg, state, cfg.max_builders - building)
             if found:
                 fs.save_feature(root, state)
+                building += sum(1 for j in found if j["step"] == "build")
                 jobs.extend(found)
     return jobs
 
@@ -175,9 +239,15 @@ def submit(root: Path, job_id: str, claim: str, result: object) -> None:
         if role not in stage_roles(cfg, stage) or job_key(stage, role) != key:
             raise Rejected(f"{job_id} is not a job of this project")
         check_claim(state, job_id, claim)
-        _apply(state, cfg, stage, role, validate(root, stage, role, result))
+        checked = validate(root, stage, role, result)
+        if stage == "plan":
+            _create_tasks(root, state, checked["tasks"])
+        _apply(state, cfg, stage, role, checked)
         del state["claims"][job_id]
         fs.save_feature(root, state)
+        summary = str(checked.get("verdict") or checked.get("findings") or f"{stage} submitted")
+        records.log(root, role, fid, "job_submitted", summary=summary)
+        records.discuss(root, fid, role, f"{stage}: {summary}")
 
 
 def answer(root: Path, fid: str, text: str) -> None:

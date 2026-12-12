@@ -28,6 +28,10 @@ BUILD_IT = {"verdict": "BUILD", "rice": {"r": 5, "i": 2, "c": 0.8, "e": 2}, "rea
 DESIGN = {"spec_path": "docs/spec.md", "premortem": "could be slow"}
 
 
+def task(title: str, risk: str = "Low", depends_on: list[int] | None = None) -> dict:
+    return {"title": title, "risk": risk, "depends_on": depends_on or [], "acceptance": [f"{title} works"]}
+
+
 class Repo(unittest.TestCase):
     """A temporary project with the engine installed, on branch `dev`."""
 
@@ -122,6 +126,13 @@ class Repo(unittest.TestCase):
         (self.root / "docs" / "spec.md").write_text("# spec")
         for j in self.jobs():
             self.ok(j, DESIGN if j["role"] == "architect" else {"findings": "none blocking"})
+
+    def to_build(self, *tasks: dict) -> None:
+        self.to_plan()
+        self.ok(self.jobs()[0], {"tasks": list(tasks) or [task("one")]})
+
+    def events(self) -> list[dict]:
+        return [json.loads(x) for x in (self.root / "logs" / "events.jsonl").read_text().splitlines()]
 
 
 class ConfigAndState(Repo):
@@ -253,6 +264,52 @@ class Steps(Repo):
         architect = next(j for j in self.jobs() if j["role"] == "architect")
         self.assertEqual(self.submit(architect, DESIGN).returncode, 1)
         self.assertEqual(self.submit(architect, {**DESIGN, "spec_path": "/etc/hosts"}).returncode, 1)
+
+
+class Queue(Repo):
+    def test_plan_writes_backlog_files(self) -> None:
+        self.to_build(task("Send webhook", risk="Medium"))
+        text = (self.root / "tasks" / "backlog" / "TASK-001.md").read_text()
+        for line in ("# TASK-001: Send webhook", "Risk: Medium", "Owner agent: builder", "- [ ] Send webhook works"):
+            self.assertIn(line, text)
+
+    def test_task_ids_do_not_reuse_existing(self) -> None:
+        (self.root / "tasks" / "done").mkdir(parents=True)
+        (self.root / "tasks" / "done" / "TASK-007.md").write_text("# TASK-007: old\n")
+        self.to_build(task("new one"))
+        self.assertTrue((self.root / "tasks" / "backlog" / "TASK-008.md").is_file())
+
+    def test_claimed_task_moves_to_in_progress(self) -> None:
+        self.to_build(task("one"))
+        self.assertEqual([j["id"] for j in self.jobs()], ["TASK-001:build"])
+        self.assertIn("Status: in-progress", (self.root / "tasks" / "in-progress" / "TASK-001.md").read_text())
+        self.assertFalse((self.root / "tasks" / "backlog" / "TASK-001.md").exists())
+
+    def test_dependency_blocks_job(self) -> None:
+        self.to_build(task("base"), task("on top", depends_on=[0]))
+        self.assertEqual([j["id"] for j in self.jobs()], ["TASK-001:build"])
+
+    def test_at_most_max_builders_jobs(self) -> None:
+        self.to_build(*[task(f"t{n}") for n in range(5)])
+        self.assertEqual(len(self.jobs()), 3)
+        self.assertEqual(self.jobs(), [])
+
+    def test_dependency_cycle_refused(self) -> None:
+        self.to_plan()
+        job = self.jobs()[0]
+        res = self.submit(job, {"tasks": [task("a", depends_on=[1]), task("b", depends_on=[0])]})
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("cycle", res.stderr)
+        self.assertFalse((self.root / "tasks").exists())
+
+    def test_events_carry_role(self) -> None:
+        self.to_build(task("one"))
+        self.jobs()
+        roles = {(e["agent"], e["task_id"]) for e in self.events()}
+        self.assertIn(("product-manager", "FEAT-001"), roles)
+        self.assertIn(("manager", "FEAT-001"), roles)
+        self.assertIn(("builder", "TASK-001"), roles)
+        self.assertIn("`builder`", (self.root / "logs" / "discussions" / "TASK-001.md").read_text())
 
 
 if __name__ == "__main__":

@@ -1,5 +1,8 @@
 # Changelog
 
+## v1.3.3 — 2026-12-13
+- **Mistakes reach the Console (`templates/telemetry_outbox.py`):** unsynced rows of the local `mistakes` table are sent with events (`"mistakes"` list, up to 50 per request) and marked synced only when the Console answers with `mistakes_accepted` covering them. A Console that predates this (no such field) leaves them queued; rows with an unknown category or severity are never sent, and long text is trimmed to the Console's limits, so one bad row cannot block events. Needs agentkit-console with `POST /api/v1/ingest` mistakes support.
+
 ## v1.3.2 — 2026-12-13
 - **Subagent attribution (`templates/log_event.py`):** hook events fired inside a subagent now carry that subagent's role (from the hook's `agent_type`) instead of `orchestrator`/`unknown`. An explicit `AGENT_ROLE` still wins, and the main session is unchanged.
 - **Mistake ledger (`templates/log_mistake.py`, installed as `scripts/agents/log-mistake`):** shipped with AgentKit for the first time. It writes `logs/mistakes.jsonl` and the local outbox, redacts secrets, prints the repeat-mistake and circuit-breaker notices, warns (not silently) if the outbox write fails, and `--reconcile-jsonl` copies ledger rows the outbox missed. Sending mistakes to the Console needs a Console endpoint that does not exist yet.

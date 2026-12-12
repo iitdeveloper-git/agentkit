@@ -198,6 +198,24 @@ def open_wal_db(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+MISTAKE_CATEGORIES = (
+    "untested-output", "wrong-contract", "unsafe-shortcut", "vacuous-check",
+    "process-violation", "scope-creep", "security", "regression",
+)
+MISTAKE_SEVERITIES = ("low", "medium", "high", "critical")
+MISTAKES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS mistakes (
+    mistake_id TEXT PRIMARY KEY, schema_version TEXT NOT NULL, ts TEXT NOT NULL, repo TEXT NOT NULL,
+    machine_id TEXT NOT NULL, agent TEXT NOT NULL, model TEXT NOT NULL, runtime TEXT NOT NULL,
+    task_id TEXT NOT NULL, category TEXT NOT NULL, severity TEXT NOT NULL, files_json TEXT,
+    caught_by TEXT NOT NULL, description TEXT NOT NULL, check_added TEXT,
+    synced INTEGER NOT NULL DEFAULT 0, synced_at TEXT)
+"""
+# Console limits (agentkit-console ingest.py); anything longer would make it reject the whole request.
+_MISTAKE_CAPS = {"agent": 64, "model": 128, "task": 128, "caught_by": 128, "check_added": 256, "description": 2000}
+MAX_MISTAKES_PER_REQUEST = 50
+
+
 def init_db(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute(
@@ -400,12 +418,13 @@ def flush_outbox(
                         "SELECT * FROM events WHERE synced = 0 ORDER BY ts ASC LIMIT ?",
                         (batch_size,),
                     ).fetchall()
-                    if not rows:
+                    mrows = _mistakes_for_sync(conn, min(batch_size, MAX_MISTAKES_PER_REQUEST))
+                    if not rows and not mrows:
                         prune_old_rows(conn, retention_days=retention_days, remote_configured=True)
                         return 0
                     payload = {
                         "schema_version": "1.0",
-                        "repo": rows[0]["repo"],
+                        "repo": (rows or mrows)[0]["repo"],
                         "machine_id": machine_id(),
                         "events": [
                             {
@@ -432,6 +451,7 @@ def flush_outbox(
                             }
                             for r in rows
                         ],
+                        "mistakes": [_mistake_payload(r) for r in mrows],
                     }
                     req = urllib.request.Request(
                         f"{url}/api/v1/ingest",
@@ -446,8 +466,12 @@ def flush_outbox(
                     with opener.open(req, timeout=timeout_s) as resp:
                         if 200 <= resp.status < 300:
                             now = datetime.now(timezone.utc).isoformat()
+                            confirmed = _confirmed_mistakes(resp)
                             ids = [(now, r["event_id"]) for r in rows]
                             conn.executemany("UPDATE events SET synced = 1, synced_at = ? WHERE event_id = ?", ids)
+                            if mrows and confirmed >= len(mrows):
+                                conn.executemany("UPDATE mistakes SET synced = 1, synced_at = ? WHERE mistake_id = ?",
+                                                 [(now, r["mistake_id"]) for r in mrows])
                             prune_old_rows(conn, retention_days=retention_days, remote_configured=True)
                             return len(rows)
             finally:
@@ -455,6 +479,39 @@ def flush_outbox(
     except Exception:
         return 0
     return 0
+
+
+def _mistakes_for_sync(conn: sqlite3.Connection, limit: int) -> list[sqlite3.Row]:
+    try:
+        conn.execute(MISTAKES_SCHEMA)
+        rows = conn.execute("SELECT * FROM mistakes WHERE synced = 0 ORDER BY ts ASC LIMIT ?", (limit,)).fetchall()
+    except sqlite3.Error:
+        return []
+    # Rows the Console would refuse (unknown category/severity) are never sent, so they cannot block the rest.
+    return [r for r in rows if r["category"] in MISTAKE_CATEGORIES and r["severity"] in MISTAKE_SEVERITIES]
+
+
+def _mistake_payload(r: sqlite3.Row) -> dict:
+    out = {
+        "mistake_id": r["mistake_id"], "schema_version": r["schema_version"], "ts": r["ts"], "repo": r["repo"],
+        "machine_id": r["machine_id"], "runtime": r["runtime"], "category": r["category"],
+        "severity": r["severity"], "files": [str(f)[:300] for f in json.loads(r["files_json"] or "[]")[:20]],
+        "agent": r["agent"], "model": r["model"], "task": r["task_id"], "caught_by": r["caught_by"],
+        "description": r["description"], "check_added": r["check_added"] or "",
+    }
+    for key, cap in _MISTAKE_CAPS.items():
+        out[key] = str(out[key] or "")[:cap]
+    return out
+
+
+def _confirmed_mistakes(resp: object) -> int:
+    """How many mistakes the Console says it stored; 0 for a Console that predates mistakes."""
+    try:
+        body = json.loads(resp.read().decode("utf-8"))  # type: ignore[attr-defined]
+        value = body.get("mistakes_accepted")
+        return value if isinstance(value, int) and not isinstance(value, bool) else 0
+    except Exception:
+        return 0
 
 
 def acquire_dash_lock(lock_path: Path, stale_seconds: float = 120.0) -> bool:

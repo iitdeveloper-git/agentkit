@@ -598,5 +598,135 @@ class LogMistakeTests(unittest.TestCase):
         self.assertTrue((self.root / "logs" / "mistakes.jsonl").exists())
 
 
+class MistakeSyncTests(unittest.TestCase):
+    """The outbox sends mistakes with events and marks them synced only when the Console confirms storing them."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.db = self.dir / "state.db"
+        self.lock = self.dir / "flush.lock"
+        self.requests: list[dict] = []
+        self.reply = (200, {})
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                outer.requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                code, body = outer.reply
+                data = json.dumps(body).encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        self.srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
+        env = mock.patch.dict(os.environ, {"AGENTKIT_CONSOLE_URL": f"http://127.0.0.1:{self.srv.server_port}",
+                                           "AGENTKIT_INGEST_TOKEN": "tok"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def put(self, events: int = 0, mistakes: int = 0, with_table: bool = True) -> None:
+        with sqlite3.connect(self.db) as conn:
+            to.init_db(conn)
+            if with_table:
+                conn.execute(to.MISTAKES_SCHEMA)
+            for i in range(events):
+                conn.execute("INSERT INTO events (event_id, schema_version, ts, repo, machine_id, agent, task_id, event_type, synced)"
+                             " VALUES (?, '1.0', ?, 'r', 'm', 'builder', 'T', 'x', 0)", (f"e{i}", f"2026-12-12T10:00:0{i}Z"))
+            for i in range(mistakes):
+                conn.execute("INSERT INTO mistakes (mistake_id, schema_version, ts, repo, machine_id, agent, model, runtime,"
+                             " task_id, category, severity, files_json, caught_by, description, check_added, synced)"
+                             " VALUES (?, '1.0', ?, 'r', 'm', 'builder', '', '', 'T', 'regression', 'high', '[\"a.py\"]',"
+                             " 'ci', 'd', 'c', 0)", (f"m{i}", f"2026-12-12T10:00:0{i}Z"))
+
+    def synced(self, table: str) -> list[int]:
+        with sqlite3.connect(self.db) as conn:
+            return [r[0] for r in conn.execute(f"SELECT synced FROM {table} ORDER BY 1, rowid")]
+
+    def flush(self) -> int:
+        return to.flush_outbox(self.db, self.lock, timeout_s=2.0)
+
+    def test_sends_events_and_mistakes_together_and_marks_both_on_confirmation(self) -> None:
+        self.put(events=2, mistakes=2)
+        self.reply = (200, {"status": "ok", "mistakes_accepted": 2})
+        self.flush()
+        sent = self.requests[0]
+        self.assertEqual(len(sent["events"]), 2)
+        self.assertEqual([m["mistake_id"] for m in sent["mistakes"]], ["m0", "m1"])
+        self.assertEqual(sent["mistakes"][0]["files"], ["a.py"])
+        self.assertEqual((self.synced("events"), self.synced("mistakes")), ([1, 1], [1, 1]))
+
+    def test_mistakes_alone_are_flushed(self) -> None:
+        self.put(mistakes=1)
+        self.reply = (200, {"mistakes_accepted": 1})
+        self.flush()
+        self.assertEqual((self.requests[0]["events"], len(self.requests[0]["mistakes"])), ([], 1))
+        self.assertEqual(self.synced("mistakes"), [1])
+
+    def test_old_console_that_does_not_confirm_keeps_mistakes_unsynced(self) -> None:
+        self.put(events=1, mistakes=1)
+        self.reply = (200, {"status": "ok"})  # a Console from before mistakes existed
+        self.flush()
+        self.assertEqual((self.synced("events"), self.synced("mistakes")), ([1], [0]))
+
+    def test_partial_confirmation_keeps_mistakes_unsynced(self) -> None:
+        self.put(mistakes=2)
+        self.reply = (200, {"mistakes_accepted": 1})
+        self.flush()
+        self.assertEqual(self.synced("mistakes"), [0, 0])
+
+    def test_server_error_keeps_everything_unsynced(self) -> None:
+        self.put(events=1, mistakes=1)
+        self.reply = (500, {})
+        self.flush()
+        self.assertEqual((self.synced("events"), self.synced("mistakes")), ([0], [0]))
+
+    def test_second_flush_sends_nothing_once_confirmed(self) -> None:
+        self.put(mistakes=1)
+        self.reply = (200, {"mistakes_accepted": 1})
+        self.flush()
+        self.flush()
+        self.assertEqual(len(self.requests), 1)
+
+    def test_database_without_a_mistakes_table_still_flushes_events(self) -> None:
+        self.put(events=1, with_table=False)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("DROP TABLE IF EXISTS mistakes")
+        self.reply = (200, {})
+        self.assertEqual(self.flush(), 1)
+        self.assertEqual(self.requests[0].get("mistakes", []), [])
+        self.assertEqual(self.synced("events"), [1])
+
+    def test_row_with_unknown_category_is_not_sent_and_does_not_block_others(self) -> None:
+        self.put(events=1, mistakes=2)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE mistakes SET category = 'custom-thing' WHERE mistake_id = 'm0'")
+        self.reply = (200, {"mistakes_accepted": 1})
+        self.flush()
+        self.assertEqual([m["mistake_id"] for m in self.requests[0]["mistakes"]], ["m1"])
+        self.assertEqual((self.synced("events"), self.synced("mistakes")), ([1], [0, 1]))
+
+    def test_over_long_text_is_trimmed_to_the_console_limit(self) -> None:
+        self.put(mistakes=1)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE mistakes SET description = ?", ("x" * 5000,))
+        self.reply = (200, {"mistakes_accepted": 1})
+        self.flush()
+        self.assertEqual(len(self.requests[0]["mistakes"][0]["description"]), 2000)
+
+    def test_events_only_payload_keeps_old_shape_when_no_mistakes(self) -> None:
+        self.put(events=1)
+        self.flush()
+        self.assertEqual(self.requests[0]["mistakes"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

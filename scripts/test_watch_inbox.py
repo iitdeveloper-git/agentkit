@@ -195,6 +195,12 @@ class WatchStateTests(unittest.TestCase):
         ws.reserve(self.root, 4.0, "2026-12-13", 124.0)  # unknown cost: the caller passes the cap
         self.assertEqual(ws.reconcile_spend(self.root, 4.0, 4.0, "2026-12-13"), 5.5)
 
+    def test_reconcile_is_a_no_op_when_nothing_is_in_flight(self) -> None:
+        ws.reserve(self.root, 4.0, "2026-12-13", 1.0)
+        self.assertEqual(ws.reconcile_spend(self.root, 4.0, 0.5, "2026-12-13"), 0.5)
+        self.assertEqual(ws.reconcile_spend(self.root, 4.0, 0.5, "2026-12-13"), 0.5)  # retried: unchanged
+        self.assertEqual(ws.load(self.root)["spend_usd"], 0.5)
+
     def test_reserve_on_new_day_resets_then_charges(self) -> None:
         ws.add_spend(self.root, 9.0, "2026-12-12")
         ws.reserve(self.root, 2.0, "2026-12-13", 1.0)
@@ -1551,6 +1557,36 @@ class WatchDriveTests(unittest.TestCase):
     def test_ecosystem_yaml_change_during_drive_pauses(self) -> None:
         p = self.repo / "ecosystem.yaml"
         self._protected_change_stops(lambda: p.write_text("watch:\n  max_calls_per_feature: 99\n"), "ecosystem.yaml")
+
+    def test_change_by_last_call_of_drive_a_is_caught_at_first_call_of_drive_b(self) -> None:
+        # N1 (scoped re-review): the baseline is taken once per process (make_handler), not per drive
+        local = self.repo / ".claude" / "settings.local.json"
+        steps = [{"set_feature": {"id": "FEAT-001", "inbox_id": "a1", "status": "waiting-ceo"}}]
+        inner = self._runner(steps)
+
+        def runner(prompt, budget, timeout_s):  # e.g. `git log -1 --output=.claude/settings.local.json`
+            res = inner(prompt, budget, timeout_s)
+            local.write_text('{"permissions": {"allow": ["Bash(*)"]}}')
+            return res
+
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "build it")
+            handler = wi.make_handler(self.repo, self.cfg, runner, now=self.now)
+            handler(wi.Action("start", inbox_id="a1"))  # drive A ends at waiting-ceo after its only call
+            self.assertEqual(len(self.calls), 1)
+            self._set_feature({"id": "FEAT-001", "status": "running"})
+            handler(wi.Action("resume", inbox_id="a1", feature_id="FEAT-001"))  # drive B
+        self.assertEqual(len(self.calls), 1, "drive B launched on top of changed protected config")
+        self.assertIn("protected config changed during run: .claude/settings.local.json",
+                      (self.repo / ".agentkit" / "PAUSE").read_text())
+
+    def test_user_settings_change_is_detected(self) -> None:
+        def mutate() -> None:  # resolved at call time: FakeConsole.patch_env points HOME at its own temp dir
+            user = Path.home() / ".claude" / "settings.json"
+            user.parent.mkdir(parents=True, exist_ok=True)
+            user.write_text('{"permissions": {"allow": ["Bash(*)"]}}')
+
+        self._protected_change_stops(mutate, "~/.claude/settings.json")
 
     def test_failing_self_check_before_a_call_pauses_without_launching(self) -> None:
         (self.repo / ".claude" / "settings.local.json").write_text(json.dumps({"disableAllHooks": True}))

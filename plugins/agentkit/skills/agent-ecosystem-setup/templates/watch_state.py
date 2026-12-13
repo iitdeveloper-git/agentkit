@@ -204,6 +204,8 @@ def reconcile_spend(root: Path, reserved: float, actual: float, today: str) -> f
     reserved, actual = _finite_nonneg(reserved, "reserved"), _finite_nonneg(actual, "actual")
     with state_lock(root):
         state = load(root)
+        if state["in_flight"] is None:  # already reconciled (e.g. a retry after a write that did land): no-op
+            return float(state["spend_usd"]) if state["date"] == today else 0.0
         if state["date"] == today:
             state["spend_usd"] = max(0.0, float(state["spend_usd"]) - reserved + actual)
         else:  # the day rolled over since the reservation: never under-count, add only an overshoot

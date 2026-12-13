@@ -709,16 +709,21 @@ PROTECTED_FILES = (".claude/settings.json", ".claude/settings.local.json", "ecos
 PROTECTED_REASON = "protected config changed during run"
 
 
+def _protected_paths(main: Path) -> list[tuple[str, Path]]:
+    return [(rel, Path(main) / rel) for rel in PROTECTED_FILES] + \
+        [("~/.claude/settings.json", Path.home() / ".claude" / "settings.json")]
+
+
 def _protected_digest(main: Path) -> dict:
-    """sha256 of each protected file in the main checkout (None when absent). Never raises."""
+    """sha256 of each protected file (None when absent), the user's ~/.claude/settings.json included. Never raises."""
     out: dict = {}
-    for rel in PROTECTED_FILES:
+    for label, path in _protected_paths(main):
         try:
-            out[rel] = hashlib.sha256((Path(main) / rel).read_bytes()).hexdigest()
+            out[label] = hashlib.sha256(path.read_bytes()).hexdigest()
         except FileNotFoundError:
-            out[rel] = None
+            out[label] = None
         except OSError as exc:
-            out[rel] = f"unreadable ({type(exc).__name__})"
+            out[label] = f"unreadable ({type(exc).__name__})"
     return out
 
 
@@ -726,9 +731,9 @@ def _integrity_problem(main: Path, cfg: WatchConfig, baseline: dict) -> str | No
     """C2: before every claude call. A protected file that changed since the drive started, or a failing
     self_check (hook removed, disableAllHooks, ...), means the next call could run with weaker guards."""
     current = _protected_digest(main)
-    for rel in PROTECTED_FILES:
-        if current.get(rel) != baseline.get(rel):
-            return rel
+    for label, value in current.items():
+        if value != baseline.get(label):
+            return label
     problems = self_check(main, _claude_bin(), cfg.allowed_tools)
     return f"self-check failed: {problems[0]}" if problems else None
 
@@ -750,7 +755,7 @@ def _protected_stop(root: Path, what: str, emit_fn=None) -> str:
 
 def drive_feature(root: Path, cfg: WatchConfig, runner: Runner, first_prompt: str, *, now: Callable[[], float],
                   inbox_id: str = "", feature_id: str = "", emit_fn=None,
-                  sleep: Callable[[float], None] = time.sleep) -> str:
+                  sleep: Callable[[float], None] = time.sleep, baseline: dict | None = None) -> str:
     """Telemetry wrapper around _drive: watch_run_started, then watch_run_finished (even when _drive raises)."""
     _require_tools(cfg)
     tally = {"calls": 0, "cost": 0.0}
@@ -758,14 +763,15 @@ def drive_feature(root: Path, cfg: WatchConfig, runner: Runner, first_prompt: st
     status = "error"
     try:
         status = _drive(root, cfg, runner, first_prompt, now=now, inbox_id=inbox_id, feature_id=feature_id,
-                        emit_fn=emit_fn, tally=tally, sleep=sleep)
+                        emit_fn=emit_fn, tally=tally, sleep=sleep, baseline=baseline)
         return status
     finally:
         _safe_emit(emit_fn, root, "watch_run_finished", inbox_id=inbox_id, feature_id=feature_id, ok=status in SUCCESS, calls=tally["calls"], cost_usd=tally["cost"], status=status)
 
 
 def _drive(root: Path, cfg: WatchConfig, runner: Runner, first_prompt: str, *, now: Callable[[], float],
-           inbox_id: str, feature_id: str, emit_fn, tally: dict, sleep: Callable[[float], None]) -> str:
+           inbox_id: str, feature_id: str, emit_fn, tally: dict, sleep: Callable[[float], None],
+           baseline: dict | None = None) -> str:
     """Run `claude -p` calls for one feature until it stops.
     Returns done|ended|stopped|waiting-ceo|waiting-owner|failed|budget|paused.
 
@@ -778,7 +784,8 @@ def _drive(root: Path, cfg: WatchConfig, runner: Runner, first_prompt: str, *, n
     if waiting_for_owner(feature):
         return "waiting-owner"
     sig, stale, calls, prompt = progress_signature(main, feature), 0, 0, first_prompt
-    baseline = _protected_digest(main)
+    if baseline is None:  # direct callers only; make_handler passes its once-per-process baseline (N1)
+        baseline = _protected_digest(main)
     while True:
         if _is_paused(root):
             return "paused"
@@ -844,6 +851,9 @@ def make_handler(root: Path, cfg: WatchConfig, runner: Runner | None = None, *,
     root = Path(root)
     _require_tools(cfg)
     run = runner if runner is not None else claude_runner(root, cfg)
+    # N1: ONE baseline per process (make_handler is built once, at start), compared before every call of every
+    # drive, so a change made by the last call of one drive is still caught at the first call of the next.
+    baseline = _protected_digest(feature_state.main_root(root))
 
     def finish(status: str) -> None:
         if status in SUCCESS:  # failures were recorded inside drive_feature; budget/paused change nothing
@@ -852,11 +862,11 @@ def make_handler(root: Path, cfg: WatchConfig, runner: Runner | None = None, *,
     def handle(action: Action) -> None:
         if action.kind == "start":
             finish(drive_feature(root, cfg, run, watch_runner.START_PROMPT(action.inbox_id), now=now,
-                                 inbox_id=action.inbox_id, emit_fn=emit_fn, sleep=sleep))
+                                 inbox_id=action.inbox_id, emit_fn=emit_fn, sleep=sleep, baseline=baseline))
         elif action.kind == "resume":
             finish(drive_feature(root, cfg, run, watch_runner.RESUME_PROMPT(action.feature_id), now=now,
                                  inbox_id=action.inbox_id, feature_id=action.feature_id, emit_fn=emit_fn,
-                                 sleep=sleep))
+                                 sleep=sleep, baseline=baseline))
         elif action.kind == "answer":
             import feature_steps
             feature_inbox.sync_replies(feature_state.main_root(root), feature_steps.answer)

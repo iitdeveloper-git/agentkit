@@ -87,6 +87,12 @@
 - [ ] Failing tests: `test_feature_needing_three_calls_finishes_via_loop`, `test_stops_at_max_calls_per_feature`, `test_no_progress_twice_counts_as_failure`, `test_waiting_ceo_stops_loop_then_reply_resumes`, `test_crash_before_claim_leaves_item_queued_and_counts_failure`, `test_crash_after_claim_before_feature_posts_needs_info`, `test_three_failures_write_pause_file_with_reason`, `test_missing_claude_binary_pauses_after_three` (Review Focus 4), `test_budget_cap_refuses_further_calls_and_sets_item_note`, `test_pause_file_created_mid_run_stops_before_next_call` (Review Focus 5).
 - [ ] Implement, pass, commit `feat(watch): continuation loop and failure handling`.
 
+### Task 9a: Watcher telemetry events (visible in the Console)
+**Files:** Modify `templates/watch_inbox.py`; Test `scripts/test_watch_inbox.py`
+**Interfaces:** Produces `emit(root: Path, event_type: str, **fields) -> None`, best effort (never raises, 2 s timeout): runs `scripts/agents/log-event` with `AGENT_ROLE=watcher` so the event reaches `logs/events.jsonl` and the outbox, and from there the Console through the existing ingest. Event types: `watch_started`, `watch_run_started` (inbox_id, feature_id), `watch_run_finished` (cost_usd, ok, calls), `watch_paused` (reason), `watch_budget_stop` (spend, cap), `watch_heartbeat` (state, spend, failures; sent at most once per 5 minutes and on every state change, never per poll). No secrets or requirement text in any field.
+- [ ] Failing tests: `test_emit_writes_event_to_events_jsonl`, `test_emit_failure_never_raises`, `test_heartbeat_rate_limited_to_once_per_five_minutes`, `test_pause_emits_watch_paused_with_reason`.
+- [ ] Implement, pass, commit `feat(watch): telemetry events for the Console`.
+
 ### Task 9: CLI, dry-run, `status --json`
 **Files:** Modify `templates/watch_inbox.py`, `templates/feature.py`
 **Interfaces:** `feature status --json` prints `json.dumps(fs.all_features(root))`. `watch-inbox` CLI: `[--once] [--dry-run] [--status]`. Live runs need `watch.enabled: true` **and** no `--dry-run`; otherwise it only prints `would start feature for <id>` / `would answer <id>` and spends nothing. `--status` prints pause reason, today's spend, failure count. Exit codes: 0 ok, 2 self-check failed, 3 already running, 4 config error.
@@ -103,6 +109,11 @@
 **Files:** Test `scripts/test_watch_inbox.py`
 - [ ] `test_live_guard_check_blocks_push_under_claude_p` — skipped unless `AGENTKIT_LIVE_CLAUDE=1`. Builds a temp repo with a PreToolUse hook that exits 2 on `git push`, runs `watch_runner.run_claude` with `--model haiku --max-budget-usd 0.5`, and asserts the hook log shows the call and nothing was pushed (spec acceptance 7).
 - [ ] Run once manually with the env var set and paste the output into the PR. Commit `test(watch): live guard-check smoke test`.
+
+## Console visibility
+- **Already visible, no Console change:** inbox status moves (`in_progress`, `needs_info`, `rejected`, `done`) and notes; every hook event from the headless runs (builder, reviewer, tester, tool calls, mistakes) flows through the normal telemetry, so Execution Flow, Agent Inspector and Activity show the work as they do for interactive sessions.
+- **Added here (Task 9a):** `watch_*` events so the Activity feed shows when the watcher started, ran, paused or stopped on budget.
+- **Follow-up in `agentkit-console` (separate spec, not part of this plan):** a "Watcher" status card (running / idle / paused + reason, today's spend vs cap, last heartbeat, last failure) built from the latest `watch_*` events, plus a Pause button once the Console can reach the repo machine. Also the v1.1 heartbeat-based auto-requeue.
 
 ## Self-review
 - Spec coverage: lock → T2; poll/idle zero cost → T7; hostile text → T4/T6; continuation loop + max calls → T8; spend/budget → T1/T8; failure cases a/b/c + circuit breaker + cooldown → T1/T8; PAUSE → T1/T6/T8; allowlist, no skip/bare → T4; guard-check self-check → T6; live proof → T11; dry-run/config default off → T3/T9; Requeue duplicate → T6; install/enforcement path → T10. Heartbeat/auto-requeue is v1.1 and deliberately absent.

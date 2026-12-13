@@ -11,7 +11,9 @@ Rule: one task at a time, test first, tick `[x]` only after its tests pass and t
 - [ ] T6 self-check (guard hook, binary, feature script) + `next_action` decision
 - [ ] T7 poll loop with injectable sleep/now and backoff
 - [ ] T8 continuation loop, no-progress detection, three failure cases, circuit breaker, budget stop
+- [ ] T9a `emit()` watcher telemetry events (`watch_*`) so the Console Activity feed shows the watcher
 - [ ] T9 CLI (`--once --dry-run --status`), `feature status --json`
 - [ ] T10 scaffold install, `ecosystem.yaml` block, CI step, README, CHANGELOG, v1.4.0
 - [ ] T11 opt-in live guard-check smoke test (run once, paste output in PR)
 - [ ] Rollout (owner): dry-run on sendrin, then `watch.enabled: true` at Low risk, one night, review digest
+- [ ] Follow-up (agentkit-console repo, own spec): Watcher status card from `watch_*` events

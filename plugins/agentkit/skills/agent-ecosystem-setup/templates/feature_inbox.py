@@ -60,6 +60,49 @@ def post_status(root: Path, state: dict) -> bool:
     return True
 
 
+def pull_reply(state: dict) -> str | None:
+    """Return a new CEO reply from the Console inbox if this waiting-ceo feature was answered in the UI."""
+    if state.get("status") != "waiting-ceo" or not state.get("inbox_id") or not configured():
+        return None
+    item = console_inbox.get_item(str(state["inbox_id"]), status="in_progress")
+    if not item:
+        return None
+    note = str(item.get("status_note") or "").strip()
+    prefix = "CEO reply:"
+    if not note.startswith(prefix):
+        return None
+    reply = note[len(prefix) :].strip()
+    if not reply or reply == state.get("last_console_reply"):
+        return None
+    return reply
+
+
+def sync_replies(root: Path, answer_fn) -> int:
+    """Pull any new CEO replies from the Console inbox and apply them to waiting-ceo features."""
+    if not configured():
+        return 0
+    waiting = [s for s in fs.all_features(root) if s.get("status") == "waiting-ceo" and s.get("inbox_id")]
+    if not waiting:
+        return 0
+    applied = 0
+    for state in waiting:
+        try:
+            reply = pull_reply(state)
+        except Exception as exc:
+            print(f"warning: could not check Console reply for {state['id']} ({exc})", file=sys.stderr)
+            continue
+        if not reply:
+            continue
+        answer_fn(root, state["id"], reply)
+        with fs.locked(root):
+            fresh = fs.load_feature(root, state["id"])
+            fresh["last_console_reply"] = reply
+            fresh["posted"] = "in_progress"
+            fs.save_feature(root, fresh)
+        applied += 1
+    return applied
+
+
 def sync_all(root: Path) -> None:
     for state in fs.all_features(root):
         post_status(root, state)

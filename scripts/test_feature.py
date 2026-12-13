@@ -878,6 +878,22 @@ class InboxLink(Repo):
         self.assertNotEqual(self.run_cli("answer", "FEAT-001", "not asked").returncode, 0)
         self.assertEqual(self.console.posts, before)
 
+    def test_console_reply_automatically_resumes_waiting_feature(self) -> None:
+        self.cli("new", "--from-inbox")
+        res = self.submit(self.jobs()[0], {**INTAKE, "questions": ["Which carriers?"]})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.state()["status"], "waiting-ceo")
+        # Simulate CEO replying in Console UI (status -> in_progress, status_note -> "CEO reply: ...")
+        iid = self.state()["inbox_id"]
+        self.console.items[iid]["status"] = "in_progress"
+        self.console.items[iid]["status_note"] = "CEO reply: Use SendGrid and SES"
+        self.cli("status")
+        st = self.state()
+        self.assertEqual(st["status"], "running")
+        self.assertEqual(st["answers"], ["Use SendGrid and SES"])
+        self.assertEqual(st["last_console_reply"], "Use SendGrid and SES")
+        self.assertTrue(len(self.jobs()) > 0)
+
 
 class Scaffold(Repo):
     def scaffold(self, project: Path) -> str:

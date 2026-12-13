@@ -159,6 +159,11 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         root = fs.main_root(Path.cwd())
+        if args.command in {"status", "next", "new"}:
+            try:
+                inbox.sync_replies(root, steps.answer)
+            except Exception as exc:
+                print(f"warning: Console inbox reply check skipped ({exc})", file=sys.stderr)
         args.func(root, args)
     except (ConfigError, fs.StateError, steps.Rejected) as exc:
         print(f"error: {exc}", file=sys.stderr)

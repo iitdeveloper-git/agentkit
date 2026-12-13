@@ -762,6 +762,9 @@ class WatchDecisionTests(unittest.TestCase):
 
 class WatchLoopTests(unittest.TestCase):
     def setUp(self) -> None:
+        p = mock.patch.object(wi, "emit", lambda *a, **k: None)  # no real logger subprocess in these tests
+        p.start()
+        self.addCleanup(p.stop)
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name).resolve()
@@ -1068,6 +1071,9 @@ class WatchDriveTests(unittest.TestCase):
     TOOLS = ("Bash(scripts/agents/feature:*)",)
 
     def setUp(self) -> None:
+        p = mock.patch.object(wi, "emit", lambda *a, **k: None)  # no real logger subprocess in these tests
+        p.start()
+        self.addCleanup(p.stop)
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name).resolve()
@@ -1631,6 +1637,192 @@ class WatchDriveTests(unittest.TestCase):
             self.assertNotIn("build it", " ".join(a))
         self.assertAlmostEqual(self._state()["spend_usd"], 0.6)
         self.assertEqual(self._state()["consecutive_failures"], 0)
+
+
+class WatchTelemetryTests(unittest.TestCase):
+    """Task 9a: telemetry events for the Console Activity feed."""
+
+    T0 = 1_800_000_000.0
+    TOOLS = ("Bash(scripts/agents/feature:*)",)
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name).resolve()
+        self.repo = self.tmp / "repo"
+        (self.repo / "scripts" / "agents").mkdir(parents=True)
+        (self.repo / "logs").mkdir()
+        for args in (["init", "-q"], ["config", "user.name", "T"], ["config", "user.email", "t@example.com"],
+                     ["commit", "-q", "--allow-empty", "-m", "init"]):
+            subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
+        self.cfg = wi.WatchConfig(enabled=True, allowed_tools=self.TOOLS)
+        self.clock = [self.T0]
+        self.events: list[tuple[str, dict]] = []
+        env = mock.patch.dict(os.environ, {"AGENTKIT_DISABLE_BG": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def now(self) -> float:
+        return self.clock[0]
+
+    def rec(self, root, event_type, **fields) -> None:
+        self.events.append((event_type, fields))
+
+    def types(self) -> list[str]:
+        return [t for t, _ in self.events]
+
+    def install_logger(self) -> Path:
+        agents = self.repo / "scripts" / "agents"
+        shutil.copy(TEMPLATES / "log_event.py", agents / "log-event")
+        shutil.copy(TEMPLATES / "telemetry_outbox.py", agents / "telemetry_outbox.py")
+        return agents / "log-event"
+
+    def read_events(self) -> list[dict]:
+        path = self.repo / "logs" / "events.jsonl"
+        return [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()] if path.exists() else []
+
+    def loop(self, iterations: int, now=None, on_action=None) -> None:
+        import contextlib
+        import io
+        sleeps: list[float] = []
+
+        def sleep(sec: float) -> None:
+            sleeps.append(sec)
+            if len(sleeps) >= iterations:
+                raise wi._Stop()
+
+        with wf.FakeConsole() as con, con.patch_env(), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            wi.run_forever(self.repo, self.cfg, sleep=sleep, now=now or self.now, emit_fn=self.rec,
+                           on_action=on_action or (lambda a: None))
+
+    # -- emit itself
+    def test_emit_writes_event_to_events_jsonl(self) -> None:
+        self.install_logger()
+        wi.emit(self.repo, "watch_run_finished", inbox_id="a1", ok=True, calls=3, cost_usd=0.75,
+                note="api_key=ZZZsecretvalue9999")
+        events = self.read_events()
+        self.assertEqual(len(events), 1)
+        ev = events[0]
+        self.assertEqual((ev["event_type"], ev["agent"]), ("watch_run_finished", "watcher"))
+        self.assertEqual(ev["cost_usd"], 0.75)
+        self.assertIn("calls=3", ev["summary"])
+        self.assertNotIn("ZZZsecretvalue9999", json.dumps(ev))
+        self.assertLessEqual(len(ev["summary"]), 200)
+
+    def test_emit_never_puts_secret_into_logger_argv(self) -> None:
+        argvs = []
+
+        def fake_run(cmd, **kw):
+            argvs.append((cmd, kw))
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        logger = self.tmp / "log-event"
+        logger.write_text("x")
+        with mock.patch.object(wi, "_FALLBACK_LOGGER", logger), mock.patch.object(wi.subprocess, "run", fake_run):
+            wi.emit(self.tmp, "watch_paused", reason="boom token=ZZZsecretvalue9999 " + "x" * 400)
+        cmd, kw = argvs[0]
+        self.assertNotIn("ZZZsecretvalue9999", " ".join(cmd))
+        self.assertLessEqual(len(cmd[cmd.index("--summary") + 1]), 200)
+        self.assertEqual(kw["env"]["AGENT_ROLE"], "watcher")
+        self.assertEqual(kw["timeout"], 2.0)
+
+    def test_emit_failure_never_raises(self) -> None:
+        gone = self.tmp / "nope.py"
+        bad = self.tmp / "bad.py"
+        bad.write_text("import sys\nsys.exit(1)\n")
+        slow = self.tmp / "slow.py"
+        slow.write_text("import time\ntime.sleep(10)\n")
+        for logger in (gone, bad, slow):
+            with self.subTest(logger=logger.name), mock.patch.object(wi, "_FALLBACK_LOGGER", logger), \
+                    mock.patch.object(wi, "_EMIT_TIMEOUT_S", 0.3):
+                t0 = time.monotonic()
+                self.assertIsNone(wi.emit(self.tmp, "watch_started"))
+                self.assertLess(time.monotonic() - t0, 3.0)
+        with mock.patch.object(wi, "_FALLBACK_LOGGER", bad):  # unwritable / missing cwd
+            self.assertIsNone(wi.emit(self.tmp / "no" / "such" / "dir", "watch_started"))
+
+    # -- heartbeat / paused wiring
+    def test_heartbeat_rate_limited_to_once_per_five_minutes(self) -> None:
+        self.loop(8, now=lambda: self.T0 + 0)       # 8 polls, same instant: one heartbeat
+        beats = [f for t, f in self.events if t == "watch_heartbeat"]
+        self.assertEqual(len(beats), 1)
+        self.assertEqual(beats[0]["state"], "idle")
+        self.assertEqual(self.types().count("watch_started"), 1)
+        self.events.clear()
+        ticks = iter(range(100))
+        self.loop(7, now=lambda: self.T0 + next(ticks) * 100.0)  # polls 100 s apart, a few spanning 300 s
+        times = len([1 for t, _ in self.events if t == "watch_heartbeat"])
+        self.assertEqual(times, 3)  # t=0, 300 (poll 4), 600 (poll 7), now() is also read once per poll
+
+    def test_heartbeat_immediately_on_state_kind_change(self) -> None:
+        self.loop(2)
+        self.events.clear()
+        ws.record_failure(self.repo, "boom", self.T0, 60, 1)  # trips PAUSE
+        self.loop(1)
+        kinds = [f["state"] for t, f in self.events if t == "watch_heartbeat"]
+        self.assertEqual(kinds, ["paused"])
+
+    def test_pause_emits_watch_paused_with_reason(self) -> None:
+        (self.repo / ".agentkit").mkdir(exist_ok=True)
+        (self.repo / ".agentkit" / "PAUSE").write_text("owner said stop\n")
+        self.loop(3)
+        paused = [f for t, f in self.events if t == "watch_paused"]
+        self.assertEqual(len(paused), 1)  # only the first time the kind changes
+        self.assertEqual(paused[0]["reason"], "owner said stop")
+
+    def test_failure_that_trips_pause_emits_watch_paused(self) -> None:
+        cfg = wi.WatchConfig(enabled=True, allowed_tools=self.TOOLS, max_consecutive_failures=1)
+        runner = lambda p, b, t: wr.RunResult(ok=False, cost_usd=0.0, error="exit 1 token=ZZZsecretvalue9999")  # noqa: E731
+        self.assertEqual(wi.drive_feature(self.repo, cfg, runner, "go", now=self.now, inbox_id="a1",
+                                          emit_fn=self.rec), "failed")
+        paused = [f for t, f in self.events if t == "watch_paused"]
+        self.assertEqual(len(paused), 1)
+        self.assertNotIn("ZZZsecretvalue9999", paused[0]["reason"])
+
+    # -- drive events
+    def test_full_drive_emits_started_then_finished_with_calls_and_cost(self) -> None:
+        steps = [wr.RunResult(ok=True, cost_usd=0.25), wr.RunResult(ok=True, cost_usd=0.5)]
+        n = [0]
+
+        def runner(prompt, budget, timeout_s):
+            n[0] += 1
+            st = {"id": "FEAT-001", "request": "secret requirement text", "created": "x", "inbox_id": "a1",
+                  "status": "done" if n[0] == 2 else "running", "stage": f"s{n[0]}", "results": {}, "claims": {},
+                  "questions": [], "answers": [], "tasks": {}, "note": ""}
+            fs.save_feature(self.repo, st)
+            return steps[n[0] - 1]
+
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "secret requirement text")
+            status = wi.drive_feature(self.repo, self.cfg, runner, "go", now=self.now, inbox_id="a1",
+                                      emit_fn=self.rec)
+        self.assertEqual(status, "done")
+        self.assertEqual(self.types(), ["watch_run_started", "watch_run_finished"])
+        fin = self.events[1][1]
+        self.assertEqual((fin["ok"], fin["calls"], fin["status"]), (True, 2, "done"))
+        self.assertAlmostEqual(fin["cost_usd"], 0.75)
+        self.assertNotIn("secret requirement", json.dumps(self.events))
+
+    def test_budget_outcome_emits_watch_budget_stop(self) -> None:
+        ws.add_spend(self.repo, 10.0, time.strftime("%Y-%m-%d", time.gmtime(self.T0)))
+        status = wi.drive_feature(self.repo, self.cfg, lambda *a: self.fail("no call"), "go", now=self.now,
+                                  inbox_id="a1", emit_fn=self.rec)
+        self.assertEqual(status, "budget")
+        self.assertEqual(self.types(), ["watch_run_started", "watch_budget_stop", "watch_run_finished"])
+        self.assertEqual(self.events[1][1], {"spend": 10.0, "cap": 10.0})
+        self.assertFalse(self.events[2][1]["ok"])
+
+    def test_broken_emit_fn_cannot_break_the_loop(self) -> None:
+        def boom(*a, **k):
+            raise RuntimeError("logger exploded")
+
+        import contextlib
+        import io
+        with wf.FakeConsole() as con, con.patch_env(), contextlib.redirect_stdout(io.StringIO()):
+            rc = wi.run_forever(self.repo, self.cfg, once=True, sleep=lambda s: None, now=self.now, emit_fn=boom,
+                                on_action=lambda a: None)
+        self.assertEqual(rc, 0)
 
 
 if __name__ == "__main__":

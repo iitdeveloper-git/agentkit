@@ -235,12 +235,59 @@ def _safe_str(exc: BaseException) -> str:
     return type(exc).__name__
 
 
+# ---------------------------------------------------------------- telemetry (Task 9a)
+
+_EMIT_TIMEOUT_S = 2.0
+HEARTBEAT_S = 300.0
+_FALLBACK_LOGGER = Path(__file__).resolve().with_name("log_event.py")
+_STATE_KIND = {"idle": "idle", "paused": "paused", "budget": "budget", "cooldown": "cooldown"}
+
+
+def _summary(event_type: str, fields: dict) -> str:
+    parts = []
+    for k, v in fields.items():
+        if v is None or k == "cost_usd":
+            continue
+        if isinstance(v, float):
+            v = round(v, 4)
+        parts.append(f"{k}={_clean_note(' '.join(str(v).split()), 120)}")
+    return _clean_note(" ".join([event_type, *parts]), 200)
+
+
+def emit(root: Path, event_type: str, **fields) -> None:
+    """Best effort telemetry for the Console Activity feed. Never raises, never waits more than 2 s."""
+    try:
+        root = Path(root)
+        logger = root / "scripts" / "agents" / "log-event"
+        if not logger.is_file():
+            logger = _FALLBACK_LOGGER
+        if not logger.is_file():
+            return
+        cmd = [sys.executable, str(logger), "--event-type", event_type, "--agent", "watcher",
+               "--summary", _summary(event_type, fields)]
+        cost = fields.get("cost_usd")
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(cost) and cost >= 0:
+            cmd += ["--cost-usd", repr(float(cost))]
+        subprocess.run(cmd, cwd=root, env={**os.environ, "AGENT_ROLE": "watcher"}, stdin=subprocess.DEVNULL,
+                       capture_output=True, timeout=_EMIT_TIMEOUT_S)
+    except Exception:
+        pass
+
+
+def _safe_emit(emit_fn, root: Path, event_type: str, **fields) -> None:
+    """Never raises (an injected emit_fn included); KeyboardInterrupt/SystemExit still propagate."""
+    try:
+        (emit_fn or emit)(root, event_type, **fields)
+    except Exception:
+        pass
+
+
 def _default_on_action(action: Action) -> None:
     print(f"watch-inbox: would {action.kind} {action.inbox_id or action.feature_id}", flush=True)
 
 
 def run_forever(root: Path, cfg: WatchConfig, *, once: bool = False, sleep=time.sleep, now=time.time,
-                on_action: Callable[[Action], None] = _default_on_action) -> int:
+                on_action: Callable[[Action], None] = _default_on_action, emit_fn=None) -> int:
     """Poll loop. Console/state errors back off and retry; never raises. Returns only for `once` or Ctrl-C.
 
     on_action exceptions also call watch_state.record_failure (3 in a row trip PAUSE); a failure that cannot be
@@ -249,6 +296,20 @@ def run_forever(root: Path, cfg: WatchConfig, *, once: bool = False, sleep=time.
     root = Path(root)
     attempt = 0
     last: tuple | None = None
+    hb_kind, hb_t = None, 0.0
+    _safe_emit(emit_fn, root, "watch_started", poll_seconds=cfg.poll_seconds)
+
+    def beat(kind: str, t: float, today: str) -> None:
+        nonlocal hb_kind, hb_t
+        if kind == hb_kind and 0 <= t - hb_t < HEARTBEAT_S:
+            return
+        hb_kind, hb_t = kind, t
+        try:
+            st = watch_state.load(root)
+            spend, fails = (st["spend_usd"] if st["date"] == today else 0.0), st["consecutive_failures"]
+        except Exception:
+            spend, fails = None, None
+        _safe_emit(emit_fn, root, "watch_heartbeat", state=kind, spend=spend, failures=fails)
 
     def pause() -> None:
         sleep(cfg.poll_seconds * (1 + 0.1 * random.random()))
@@ -267,6 +328,9 @@ def run_forever(root: Path, cfg: WatchConfig, *, once: bool = False, sleep=time.
                 attempt += 1
                 print(f"watch-inbox: error ({type(exc).__name__}): {_safe_str(exc)[:300]}; retry {attempt}", file=sys.stderr, flush=True)
             else:
+                if action.kind == "paused" and hb_kind != "paused":
+                    _safe_emit(emit_fn, root, "watch_paused", reason=_clean_note(action.reason, MAX_REASON))
+                beat(_STATE_KIND.get(action.kind, "running"), t, today)
                 if action.kind in _ACT:
                     last = None
                     try:
@@ -281,7 +345,8 @@ def run_forever(root: Path, cfg: WatchConfig, *, once: bool = False, sleep=time.
                             reason = _clean_note(f"on_action {action.kind} raised {type(exc).__name__}: {_safe_str(exc)}",
                                                  MAX_REASON)
                             print(f"watch-inbox: {reason}; retry {attempt}", file=sys.stderr, flush=True)
-                            watch_state.record_failure(root, reason, now(), 300, cfg.max_consecutive_failures)
+                            if watch_state.record_failure(root, reason, now(), 300, cfg.max_consecutive_failures):
+                                _safe_emit(emit_fn, root, "watch_paused", reason=reason)
                         except (KeyboardInterrupt, SystemExit):
                             raise
                         except BaseException as rec:  # unrecordable failure: fail closed, never relaunch unaccounted
@@ -493,18 +558,21 @@ def _report_failure(root: Path, inbox_id: str, feature_id: str, reason: str) -> 
     return None
 
 
-def _fail(root: Path, cfg: WatchConfig, now: Callable[[], float], inbox_id: str, feature_id: str, reason: str) -> str:
+def _fail(root: Path, cfg: WatchConfig, now: Callable[[], float], inbox_id: str, feature_id: str, reason: str,
+          emit_fn=None) -> str:
     reason = _clean_note(reason or "claude call failed", MAX_REASON)
     print(f"watch-inbox: run for {inbox_id or feature_id} failed: {reason}", file=sys.stderr, flush=True)
     feature = _report_failure(root, inbox_id, feature_id, reason)
     if feature is not None:  # never resumed again until the owner says so (watch-inbox --resume)
         watch_state.halt(root, str(feature["id"]), reason)
-    watch_state.record_failure(root, reason, now(), COOLDOWN_S, cfg.max_consecutive_failures)
+    if watch_state.record_failure(root, reason, now(), COOLDOWN_S, cfg.max_consecutive_failures):
+        _safe_emit(emit_fn, root, "watch_paused", reason=reason)
     return "failed"
 
 
-def _budget_stop(root: Path, inbox_id: str, feature_id: str, spent: float, cap: float) -> str:
+def _budget_stop(root: Path, inbox_id: str, feature_id: str, spent: float, cap: float, emit_fn=None) -> str:
     """Not a failure. Says why on the item only when a local feature exists (a queued item stays queued)."""
+    _safe_emit(emit_fn, root, "watch_budget_stop", spend=spent, cap=cap)
     try:
         feature = _find_feature(root, inbox_id, feature_id)
     except Exception:
@@ -517,7 +585,22 @@ def _budget_stop(root: Path, inbox_id: str, feature_id: str, spent: float, cap: 
 
 
 def drive_feature(root: Path, cfg: WatchConfig, runner: Runner, first_prompt: str, *, now: Callable[[], float],
-                  inbox_id: str = "", feature_id: str = "") -> str:
+                  inbox_id: str = "", feature_id: str = "", emit_fn=None) -> str:
+    """Telemetry wrapper around _drive: watch_run_started, then watch_run_finished (even when _drive raises)."""
+    _require_tools(cfg)
+    tally = {"calls": 0, "cost": 0.0}
+    _safe_emit(emit_fn, root, "watch_run_started", inbox_id=inbox_id, feature_id=feature_id)
+    status = "error"
+    try:
+        status = _drive(root, cfg, runner, first_prompt, now=now, inbox_id=inbox_id, feature_id=feature_id,
+                        emit_fn=emit_fn, tally=tally)
+        return status
+    finally:
+        _safe_emit(emit_fn, root, "watch_run_finished", inbox_id=inbox_id, feature_id=feature_id, ok=status in SUCCESS, calls=tally["calls"], cost_usd=tally["cost"], status=status)
+
+
+def _drive(root: Path, cfg: WatchConfig, runner: Runner, first_prompt: str, *, now: Callable[[], float],
+           inbox_id: str, feature_id: str, emit_fn, tally: dict) -> str:
     """Run `claude -p` calls for one feature until it stops.
     Returns done|ended|stopped|waiting-ceo|waiting-owner|failed|budget|paused.
 
@@ -537,18 +620,19 @@ def drive_feature(root: Path, cfg: WatchConfig, runner: Runner, first_prompt: st
         spent = _spent_today(root, today)
         budget = cfg.daily_usd_soft_cap - spent
         if budget <= 0:
-            return _budget_stop(root, inbox_id, feature_id, spent, cfg.daily_usd_soft_cap)
+            return _budget_stop(root, inbox_id, feature_id, spent, cfg.daily_usd_soft_cap, emit_fn)
         remaining = deadline - now()
         if remaining <= 0:
-            return _fail(root, cfg, now, inbox_id, feature_id, f"exceeded max_run_hours ({cfg.max_run_hours} h)")
+            return _fail(root, cfg, now, inbox_id, feature_id, f"exceeded max_run_hours ({cfg.max_run_hours} h)", emit_fn)
         result = runner(prompt, budget, remaining)
         calls += 1
         _charge(root, result, budget, today)
+        tally["calls"], tally["cost"] = calls, tally["cost"] + (result.cost_usd if result.cost_known else budget)
         if not result.ok:
-            return _fail(root, cfg, now, inbox_id, feature_id, result.error)
+            return _fail(root, cfg, now, inbox_id, feature_id, result.error, emit_fn)
         feature = _find_feature(root, inbox_id, feature_id)
         if feature is None:
-            return _fail(root, cfg, now, inbox_id, feature_id, "call finished but no local feature exists for the item")
+            return _fail(root, cfg, now, inbox_id, feature_id, "call finished but no local feature exists for the item", emit_fn)
         feature_id = feature_id or str(feature["id"])
         feature_inbox.post_status(main, feature)
         status = feature.get("status")
@@ -557,19 +641,19 @@ def drive_feature(root: Path, cfg: WatchConfig, runner: Runner, first_prompt: st
         if waiting_for_owner(feature):
             return "waiting-owner"
         if status != "running":
-            return _fail(root, cfg, now, inbox_id, feature_id, f"unexpected feature status {status!r}")
+            return _fail(root, cfg, now, inbox_id, feature_id, f"unexpected feature status {status!r}", emit_fn)
         new_sig = progress_signature(main, feature)
         stale = stale + 1 if new_sig == sig else 0
         sig = new_sig
         if stale >= 2:
-            return _fail(root, cfg, now, inbox_id, feature_id, "no progress in two calls in a row")
+            return _fail(root, cfg, now, inbox_id, feature_id, "no progress in two calls in a row", emit_fn)
         if calls >= cfg.max_calls_per_feature:
-            return _fail(root, cfg, now, inbox_id, feature_id, f"exceeded {cfg.max_calls_per_feature} calls")
+            return _fail(root, cfg, now, inbox_id, feature_id, f"exceeded {cfg.max_calls_per_feature} calls", emit_fn)
         prompt = watch_runner.RESUME_PROMPT(feature_id)
 
 
 def make_handler(root: Path, cfg: WatchConfig, runner: Runner | None = None, *,
-                 now: Callable[[], float] = time.time) -> Callable[[Action], None]:
+                 now: Callable[[], float] = time.time, emit_fn=None) -> Callable[[Action], None]:
     """The real on_action for run_forever. runner=None means claude_runner(root, cfg).
     Unexpected exceptions propagate (run_forever counts them)."""
     root = Path(root)
@@ -583,10 +667,10 @@ def make_handler(root: Path, cfg: WatchConfig, runner: Runner | None = None, *,
     def handle(action: Action) -> None:
         if action.kind == "start":
             finish(drive_feature(root, cfg, run, watch_runner.START_PROMPT(action.inbox_id), now=now,
-                                 inbox_id=action.inbox_id))
+                                 inbox_id=action.inbox_id, emit_fn=emit_fn))
         elif action.kind == "resume":
             finish(drive_feature(root, cfg, run, watch_runner.RESUME_PROMPT(action.feature_id), now=now,
-                                 inbox_id=action.inbox_id, feature_id=action.feature_id))
+                                 inbox_id=action.inbox_id, feature_id=action.feature_id, emit_fn=emit_fn))
         elif action.kind == "answer":
             import feature_steps
             feature_inbox.sync_replies(feature_state.main_root(root), feature_steps.answer)

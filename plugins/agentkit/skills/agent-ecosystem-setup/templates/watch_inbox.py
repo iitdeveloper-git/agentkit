@@ -13,6 +13,7 @@ import os
 import random
 import re
 import shutil
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -174,8 +175,16 @@ def next_action(root: Path, cfg: WatchConfig, now: float, today: str) -> Action:
             return Action("answer", feature_id=str(f["id"]))
     running = [f for f in features if f.get("status") == "running"]
     owned = [f for f in running if f.get("inbox_id")]
-    if owned:
-        return Action("resume", inbox_id=str(owned[0]["inbox_id"]), feature_id=str(owned[0]["id"]))
+    halted = state["halted"]
+    for f in owned:
+        if str(f["id"]) not in halted and not waiting_for_owner(f):
+            return Action("resume", inbox_id=str(f["inbox_id"]), feature_id=str(f["id"]))
+    for f in owned:  # nothing resumable: say why; these still block `start` (one run at a time)
+        fid = str(f["id"])
+        if fid in halted:
+            return Action("idle", reason=f"{fid} halted by watch-inbox ({halted[fid]}); "
+                                         "owner: watch-inbox --resume or feature retry")
+        return Action("idle", reason=f"{fid} waits for owner approval: run 'feature approve <task>'")
     if running:
         return Action("idle", reason=f"interactive feature {running[0]['id']} is running")
     by_inbox = {str(f["inbox_id"]): f for f in features if f.get("inbox_id")}
@@ -269,7 +278,8 @@ def run_forever(root: Path, cfg: WatchConfig, *, once: bool = False, sleep=time.
                         error = True
                         attempt += 1
                         try:
-                            reason = f"on_action {action.kind} raised {type(exc).__name__}: {_safe_str(exc)}"[:300]
+                            reason = _clean_note(f"on_action {action.kind} raised {type(exc).__name__}: {_safe_str(exc)}",
+                                                 MAX_REASON)
                             print(f"watch-inbox: {reason}; retry {attempt}", file=sys.stderr, flush=True)
                             watch_state.record_failure(root, reason, now(), 300, cfg.max_consecutive_failures)
                         except (KeyboardInterrupt, SystemExit):
@@ -300,6 +310,7 @@ def run_forever(root: Path, cfg: WatchConfig, *, once: bool = False, sleep=time.
 # ---------------------------------------------------------------- continuation loop and handler (Task 8)
 
 TERMINAL = ("done", "ended", "stopped", "waiting-ceo")
+SUCCESS = TERMINAL + ("waiting-owner",)  # outcomes that reset the failure counter; budget/paused do not
 MAX_NOTE = 500
 MAX_REASON = 300
 COOLDOWN_S = 300
@@ -334,8 +345,62 @@ def claude_runner(root: Path, cfg: WatchConfig) -> Runner:
 
 
 def _clean_note(text: str, limit: int) -> str:
-    from telemetry_outbox import redact
-    return redact(str(text))[:limit]
+    """Redacted and trimmed. Never raises: if redaction itself fails, the text is dropped, not leaked."""
+    try:
+        from telemetry_outbox import redact
+        return redact(str(text))[:limit]
+    except Exception:
+        return "[text dropped: redaction failed]"[:limit]
+
+
+def waiting_for_owner(state: dict) -> bool:
+    """Pure: the running feature can only move after the owner runs `feature approve <task>`.
+
+    True when at least one task is `waiting-owner` and every unfinished task is either `waiting-owner` or a
+    `build` task that still has an unfinished dependency (it cannot start before the gated task merges)."""
+    if not isinstance(state, dict) or state.get("status") != "running":
+        return False
+    tasks = state.get("tasks")
+    if not isinstance(tasks, dict) or not tasks or not all(isinstance(t, dict) for t in tasks.values()):
+        return False
+    open_tasks = {tid: t for tid, t in tasks.items() if t.get("stage") != "done"}
+    if not any(t.get("stage") == "waiting-owner" for t in open_tasks.values()):
+        return False
+    for t in open_tasks.values():
+        deps = t.get("depends_on") if isinstance(t.get("depends_on"), list) else []
+        if t.get("stage") == "waiting-owner" or (t.get("stage") == "build" and any(d in open_tasks for d in deps)):
+            continue
+        return False
+    return True
+
+
+def _task_head(main: Path, tid: str) -> str:
+    """HEAD of the task worktree .worktrees/<tid> (feature_git.worktree_path), or "" if absent/broken. Never raises."""
+    if not watch_runner.valid_inbox_id(tid):
+        return ""
+    path = Path(main) / ".worktrees" / tid
+    try:
+        if not (path / ".git").exists():
+            return ""
+        res = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True, text=True,
+                             timeout=30, stdin=subprocess.DEVNULL)
+        return res.stdout.strip() if res.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def progress_signature(main: Path, state: dict | None) -> str | None:
+    """Fingerprint for no-progress detection; `main` is the main checkout.
+
+    Leaves out `claims` (fresh uuid/expiry on every `feature next --resume`) and `posted` (reporter bookkeeping),
+    and adds the HEAD of each unfinished task's worktree so commits not yet submitted count as progress."""
+    if state is None:
+        return None
+    body = {k: v for k, v in state.items() if k not in ("claims", "posted")}
+    tasks = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
+    heads = {str(tid): _task_head(main, str(tid)) for tid, t in tasks.items()
+             if not (isinstance(t, dict) and t.get("stage") == "done")}
+    return json.dumps({"state": body, "heads": heads}, sort_keys=True, default=str)
 
 
 def _find_feature(root: Path, inbox_id: str, feature_id: str) -> dict | None:
@@ -346,13 +411,6 @@ def _find_feature(root: Path, inbox_id: str, feature_id: str) -> dict | None:
         if not feature_id and inbox_id and str(f.get("inbox_id") or "") == inbox_id:
             return f
     return None
-
-
-def _signature(state: dict | None) -> str | None:
-    """Feature-state fingerprint for no-progress detection. `posted` is the reporter's bookkeeping, not progress."""
-    if state is None:
-        return None
-    return json.dumps({k: v for k, v in state.items() if k != "posted"}, sort_keys=True)
 
 
 def _spent_today(root: Path, today: str) -> float:
@@ -372,15 +430,36 @@ def _is_paused(root: Path) -> bool:
         return True  # unreadable PAUSE: fail closed
 
 
-def _post_needs_info(inbox_id: str, note: str) -> None:
-    """Best effort: a Console error here must never hide the failure accounting."""
+def _post_needs_info(inbox_id: str, note: str) -> bool:
+    """Best effort: a Console error here must never hide the failure accounting. True when posted."""
     if not inbox_id:
-        return
+        return False
     try:
         console_inbox.update_status(inbox_id, "needs_info", role="manager", note=_clean_note(note, MAX_NOTE))
+        return True
     except Exception as exc:
         print(f"watch-inbox: could not post needs_info to {inbox_id} ({type(exc).__name__}: {_safe_str(exc)[:200]})",
               file=sys.stderr, flush=True)
+        return False
+
+
+def _mark_posted(root: Path, feature_id: str, status: str) -> None:
+    """Update only the reporter's bookkeeping field `posted` (never status/stage/tasks), so the next successful
+    feature_inbox.post_status re-posts in_progress. Never raises."""
+    try:
+        main = feature_state.main_root(root)
+        with feature_state.locked(main):
+            fresh = feature_state.load_feature(main, feature_id)
+            fresh["posted"] = status
+            feature_state.save_feature(main, fresh)
+    except Exception as exc:
+        print(f"watch-inbox: could not record posted={status} on {feature_id} ({type(exc).__name__})",
+              file=sys.stderr, flush=True)
+
+
+def _post_for_feature(root: Path, feature: dict, inbox_id: str, note: str) -> None:
+    if _post_needs_info(str(feature.get("inbox_id") or inbox_id), note):
+        _mark_posted(root, str(feature["id"]), "needs_info")
 
 
 def _item_status(inbox_id: str) -> str:
@@ -396,26 +475,30 @@ def _item_status(inbox_id: str) -> str:
     return ""
 
 
-def _report_failure(root: Path, inbox_id: str, feature_id: str, reason: str) -> None:
-    """Tell the Console why (spec failure cases a/b/c). Never edits the local feature file; never raises."""
+def _report_failure(root: Path, inbox_id: str, feature_id: str, reason: str) -> dict | None:
+    """Tell the Console why (spec failure cases a/b/c). Returns the local feature for case (a), else None.
+    Changes only the feature's `posted` bookkeeping field; never raises."""
     try:
         feature = _find_feature(root, inbox_id, feature_id)
     except Exception:
         feature = None
     if feature is not None:  # (a) a crashed run leaves the feature "running": the reporter would say in_progress
-        _post_needs_info(str(feature.get("inbox_id") or inbox_id), f"stopped: {reason}")
-        return
+        _post_for_feature(root, feature, inbox_id, f"stopped: {reason}")
+        return feature
     if not inbox_id:
-        return
+        return None
     if _item_status(inbox_id) == "in_progress":  # (c) claimed, but no feature was written
         _post_needs_info(inbox_id, PRE_FEATURE_NOTE)
     # (b) still queued (no claim made), or unknown: leave the item alone
+    return None
 
 
 def _fail(root: Path, cfg: WatchConfig, now: Callable[[], float], inbox_id: str, feature_id: str, reason: str) -> str:
     reason = _clean_note(reason or "claude call failed", MAX_REASON)
     print(f"watch-inbox: run for {inbox_id or feature_id} failed: {reason}", file=sys.stderr, flush=True)
-    _report_failure(root, inbox_id, feature_id, reason)
+    feature = _report_failure(root, inbox_id, feature_id, reason)
+    if feature is not None:  # never resumed again until the owner says so (watch-inbox --resume)
+        watch_state.halt(root, str(feature["id"]), reason)
     watch_state.record_failure(root, reason, now(), COOLDOWN_S, cfg.max_consecutive_failures)
     return "failed"
 
@@ -427,15 +510,16 @@ def _budget_stop(root: Path, inbox_id: str, feature_id: str, spent: float, cap: 
     except Exception:
         feature = None
     if feature is not None:
-        _post_needs_info(str(feature.get("inbox_id") or inbox_id),
-                         f"daily budget reached (spent ${spent:.2f} of ${cap:.2f}); resumes tomorrow or raise "
-                         "budget.daily_usd_soft_cap")
+        _post_for_feature(root, feature, inbox_id,
+                          f"daily budget reached (spent ${spent:.2f} of ${cap:.2f}); resumes tomorrow or raise "
+                          "budget.daily_usd_soft_cap")
     return "budget"
 
 
 def drive_feature(root: Path, cfg: WatchConfig, runner: Runner, first_prompt: str, *, now: Callable[[], float],
                   inbox_id: str = "", feature_id: str = "") -> str:
-    """Run `claude -p` calls for one feature until it stops. Returns done|ended|stopped|waiting-ceo|failed|budget|paused.
+    """Run `claude -p` calls for one feature until it stops.
+    Returns done|ended|stopped|waiting-ceo|waiting-owner|failed|budget|paused.
 
     Every failure records exactly one watch_state.record_failure; success accounting is the caller's (make_handler)."""
     _require_tools(cfg)
@@ -443,7 +527,9 @@ def drive_feature(root: Path, cfg: WatchConfig, runner: Runner, first_prompt: st
     main = feature_state.main_root(root)
     deadline = now() + cfg.max_run_hours * 3600
     feature = _find_feature(root, inbox_id, feature_id)
-    sig, stale, calls, prompt = _signature(feature), 0, 0, first_prompt
+    if waiting_for_owner(feature):
+        return "waiting-owner"
+    sig, stale, calls, prompt = progress_signature(main, feature), 0, 0, first_prompt
     while True:
         if _is_paused(root):
             return "paused"
@@ -468,9 +554,11 @@ def drive_feature(root: Path, cfg: WatchConfig, runner: Runner, first_prompt: st
         status = feature.get("status")
         if status in TERMINAL:
             return str(status)
+        if waiting_for_owner(feature):
+            return "waiting-owner"
         if status != "running":
             return _fail(root, cfg, now, inbox_id, feature_id, f"unexpected feature status {status!r}")
-        new_sig = _signature(feature)
+        new_sig = progress_signature(main, feature)
         stale = stale + 1 if new_sig == sig else 0
         sig = new_sig
         if stale >= 2:
@@ -489,7 +577,7 @@ def make_handler(root: Path, cfg: WatchConfig, runner: Runner | None = None, *,
     run = runner if runner is not None else claude_runner(root, cfg)
 
     def finish(status: str) -> None:
-        if status != "failed":  # failures were recorded inside drive_feature
+        if status in SUCCESS:  # failures were recorded inside drive_feature; budget/paused change nothing
             watch_state.record_success(root)
 
     def handle(action: Action) -> None:

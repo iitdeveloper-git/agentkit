@@ -59,7 +59,15 @@ def agentkit_dir(root: Path) -> Path:
 
 
 def _default() -> dict:
-    return {"date": "", "spend_usd": 0.0, "consecutive_failures": 0, "cooldown_until": 0.0, "last_error": ""}
+    return {"date": "", "spend_usd": 0.0, "consecutive_failures": 0, "cooldown_until": 0.0, "last_error": "",
+            "halted": {}}
+
+
+def _halted(v: object) -> dict:
+    """feature id -> reason. Anything but a dict of str -> str is corrupt (fail closed)."""
+    if not isinstance(v, dict) or not all(isinstance(k, str) and isinstance(r, str) for k, r in v.items()):
+        raise ValueError("halted must be an object of feature id -> reason")
+    return dict(v)
 
 
 def load(root: Path) -> dict:
@@ -78,6 +86,7 @@ def load(root: Path) -> dict:
         state["consecutive_failures"] = int(data.get("consecutive_failures", 0))
         state["cooldown_until"] = float(data.get("cooldown_until", 0.0))
         state["last_error"] = str(data.get("last_error", ""))
+        state["halted"] = _halted(data.get("halted", {}))
         return state
     except (ValueError, TypeError, OSError, UnicodeDecodeError) as exc:
         raise StateCorrupt(f"{path}: {exc}") from exc
@@ -135,6 +144,19 @@ def record_success(root: Path) -> None:
     state["consecutive_failures"] = 0
     state["cooldown_until"] = 0.0
     state["last_error"] = ""
+    save(root, state)
+
+
+def halt(root: Path, feature_id: str, reason: str) -> None:
+    """The watcher stops driving this feature until the owner resumes it (unhalt_all)."""
+    state = load(root)
+    state["halted"][str(feature_id)] = str(reason)
+    save(root, state)
+
+
+def unhalt_all(root: Path) -> None:
+    state = load(root)
+    state["halted"] = {}
     save(root, state)
 
 

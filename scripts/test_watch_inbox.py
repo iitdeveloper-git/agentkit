@@ -1261,17 +1261,21 @@ class WatchDriveTests(unittest.TestCase):
         self.assertEqual(self._state()["consecutive_failures"], 1)
 
     def test_three_failures_write_pause_file_with_reason(self) -> None:
-        self._set_feature({"id": "FEAT-001", "inbox_id": "a1"})
+        # each failure halts its own feature (I1), so three failures need three features
+        for n in (1, 2, 3):
+            self._set_feature(self._engine_state(f"FEAT-00{n}", f"a{n}"))
         bad = [{"result": wr.RunResult(ok=False, error=f"claude exited {n}")} for n in (1, 2, 3)]
         runner = self._runner(bad)
         with wf.FakeConsole() as con, con.patch_env():
-            con.queue("a1", "build it", status="in_progress")
+            for n in (1, 2, 3):
+                con.queue(f"a{n}", "build it", status="in_progress")
             handler = wi.make_handler(self.repo, self.cfg, runner, now=self.now)
             for _ in range(3):
                 self.assertEqual(self._once(handler), 0)
                 self.clock[0] += 301  # past the cooldown
             self.assertEqual(self._once(handler), 0)  # paused: no 4th call
         self.assertEqual(len(self.calls), 3)
+        self.assertEqual(sorted(self._state()["halted"]), ["FEAT-001", "FEAT-002", "FEAT-003"])
         self.assertIn("claude exited 3", (self.repo / ".agentkit" / "PAUSE").read_text(encoding="utf-8"))
         self.assertEqual(self._state()["consecutive_failures"], 3)
         notes = [s for s in con.statuses if s[1] == "needs_info"]
@@ -1330,7 +1334,7 @@ class WatchDriveTests(unittest.TestCase):
         self.assertEqual(con.statuses[-1][:2], ("a1", "needs_info"))
         self.assertIn("daily budget reached (spent $1.10 of $1.00)", con.statuses[-1][2])
         self.assertIn("budget.daily_usd_soft_cap", con.statuses[-1][2])
-        self.assertEqual(self._state()["consecutive_failures"], 0)  # budget is not a failure; success resets
+        self.assertEqual(self._state()["consecutive_failures"], 1)  # budget: not a failure, not a success (M2)
         self.assertEqual(len(self.calls), 2)
 
     def test_unknown_cost_charges_the_per_call_cap(self) -> None:
@@ -1385,6 +1389,190 @@ class WatchDriveTests(unittest.TestCase):
         (self.repo / ".agentkit" / "PAUSE").write_text("stop\n")
         self.assertEqual(self._drive(self._runner([])), "paused")
         self.assertEqual(self.calls, [])
+
+    # -- review round 1: owner gate (C1), halt on failure (I1), real signature (I2), M2, M3
+    def _engine_state(self, fid: str, inbox_id: str, tasks: dict | None = None, **extra) -> dict:
+        """Shaped like feature_state.create_feature + feature_steps._create_tasks/make_job output."""
+        st = {"id": fid, "request": "secret requirement text", "created": "2026-12-13T00:00:00+00:00",
+              "status": "running", "stage": "build" if tasks else "intake", "results": {}, "claims": {},
+              "questions": [], "answers": [], "tasks": tasks or {}, "note": "", "inbox_id": inbox_id,
+              "posted": "in_progress"}
+        st.update(extra)
+        return st
+
+    @staticmethod
+    def _task(stage: str, depends_on: list | None = None, risk: str = "Medium") -> dict:
+        return {"title": "do a thing", "risk": risk, "acceptance": ["works"], "depends_on": depends_on or [],
+                "stage": stage, "failures": 0, "commit": "", "verdicts": {}, "findings": []}
+
+    @staticmethod
+    def _claims(*job_ids: str) -> dict:
+        import uuid
+        return {j: {"claim": uuid.uuid4().hex[:12], "expires": time.time() + 7200} for j in job_ids}
+
+    def test_waiting_for_owner_predicate(self) -> None:
+        t = self._task
+        gate = self._engine_state("FEAT-001", "a1", {"TASK-001": t("waiting-owner"), "TASK-002": t("done")})
+        self.assertTrue(wi.waiting_for_owner(gate))
+        busy = self._engine_state("FEAT-001", "a1", {"TASK-001": t("waiting-owner"), "TASK-002": t("build")})
+        self.assertFalse(wi.waiting_for_owner(busy))
+        for stage in ("review", "test", "merge"):
+            self.assertFalse(wi.waiting_for_owner(
+                self._engine_state("FEAT-001", "a1", {"TASK-001": t("waiting-owner"), "TASK-002": t(stage)})))
+        blocked = self._engine_state("FEAT-001", "a1", {"TASK-001": t("waiting-owner"),
+                                                        "TASK-002": t("build", ["TASK-001"])})
+        self.assertTrue(wi.waiting_for_owner(blocked))  # TASK-002 cannot start until TASK-001 merges
+        self.assertFalse(wi.waiting_for_owner(self._engine_state("FEAT-001", "a1")))  # no tasks
+        self.assertFalse(wi.waiting_for_owner(
+            self._engine_state("FEAT-001", "a1", {"TASK-001": t("done")})))
+        self.assertFalse(wi.waiting_for_owner(
+            self._engine_state("FEAT-001", "a1", {"TASK-001": t("waiting-owner")}, status="stopped")))
+
+    def test_drive_stops_at_owner_gate_without_failure(self) -> None:
+        t = self._task
+        ws.record_failure(self.repo, "earlier", self.T0 - 1000, 300, 3)
+        building = self._engine_state("FEAT-001", "a1", {"TASK-001": t("build"), "TASK-002": t("done")},
+                                      claims=self._claims("TASK-001:build"))
+        gated = {"tasks": {"TASK-001": {**t("waiting-owner"), "note": "owner approval needed"},
+                           "TASK-002": t("done")}, "claims": {}}
+        steps = [{"set_feature": building}, {"set_feature": {"id": "FEAT-001", **gated}}]
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "build it")
+            handler = wi.make_handler(self.repo, self.cfg, self._runner(steps), now=self.now)
+            handler(wi.Action("start", inbox_id="a1"))
+            self.assertEqual(len(self.calls), 2)
+            st = self._state()
+            self.assertEqual(st["consecutive_failures"], 0)  # terminal outcome: success
+            self.assertEqual(st["halted"], {})
+            self.assertFalse(any(s[1] == "needs_info" for s in con.statuses))
+            # already at the gate: no call at all
+            self.assertEqual(wi.drive_feature(self.repo, self.cfg, self._runner([]), wr.RESUME_PROMPT("FEAT-001"),
+                                              now=self.now, inbox_id="a1", feature_id="FEAT-001"), "waiting-owner")
+        self.assertEqual(len(self.calls), 2)
+
+    def test_next_action_idles_for_feature_waiting_for_owner(self) -> None:
+        t = self._task
+        self._set_feature(self._engine_state("FEAT-001", "a1", {"TASK-001": t("waiting-owner"),
+                                                                "TASK-002": t("done")}))
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("b2", "another")
+            a = wi.next_action(self.repo, self.cfg, self.now(), self.today)
+        self.assertEqual(a.kind, "idle")
+        self.assertEqual(a.reason, "FEAT-001 waits for owner approval: run 'feature approve <task>'")
+
+    def test_failure_halts_feature_and_it_is_never_resumed(self) -> None:
+        self._set_feature(self._engine_state("FEAT-001", "a1"))
+        runner = self._runner([{"result": wr.RunResult(ok=False, error="claude exited 1")}])
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "build it", status="in_progress")
+            con.queue("b2", "another")
+            handler = wi.make_handler(self.repo, self.cfg, runner, now=self.now)
+            for _ in range(4):
+                self.assertEqual(self._once(handler), 0)
+                self.clock[0] += 301
+            a = wi.next_action(self.repo, self.cfg, self.now(), self.today)
+        self.assertEqual(len(self.calls), 1)  # halted after the FIRST failure: no resume after cooldown
+        st = self._state()
+        self.assertEqual(st["consecutive_failures"], 1)
+        self.assertIn("claude exited 1", st["halted"]["FEAT-001"])
+        self.assertEqual(a.kind, "idle")  # also blocks starting b2 (one run at a time)
+        self.assertTrue(a.reason.startswith("FEAT-001 halted by watch-inbox ("))
+        self.assertIn("owner: watch-inbox --resume or feature retry", a.reason)
+        self.assertEqual(con.items["b2"]["status"], "queued")
+        feat = fs.load_feature(self.repo, "FEAT-001")
+        self.assertEqual((feat["status"], feat["stage"], feat["posted"]), ("running", "intake", "needs_info"))
+
+    def test_unhalt_all_resumes_and_console_gets_in_progress_again(self) -> None:
+        self._set_feature(self._engine_state("FEAT-001", "a1"))
+        steps = [{"result": wr.RunResult(ok=False, error="claude exited 1")},
+                 {"set_feature": {"id": "FEAT-001", "stage": "research"}},
+                 {"set_feature": {"id": "FEAT-001", "status": "done"}}]
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "build it", status="in_progress")
+            handler = wi.make_handler(self.repo, self.cfg, self._runner(steps), now=self.now)
+            self._once(handler)
+            self.clock[0] += 301
+            self.assertEqual(con.statuses[-1][1], "needs_info")
+            ws.unhalt_all(self.repo)
+            self.assertEqual(self._state()["halted"], {})
+            self._once(handler)
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual([s[1] for s in con.statuses], ["needs_info", "in_progress", "done"])
+
+    def test_watch_state_halted_round_trip_and_validation(self) -> None:
+        self.assertEqual(ws.load(self.repo)["halted"], {})
+        ws.halt(self.repo, "FEAT-001", "boom")
+        ws.halt(self.repo, "FEAT-002", "bang")
+        self.assertEqual(ws.load(self.repo)["halted"], {"FEAT-001": "boom", "FEAT-002": "bang"})
+        ws.add_spend(self.repo, 1.0, self.today)  # other writers keep it
+        ws.record_failure(self.repo, "x", 1.0, 1, 9)
+        ws.record_success(self.repo)
+        self.assertEqual(sorted(ws.load(self.repo)["halted"]), ["FEAT-001", "FEAT-002"])
+        ws.unhalt_all(self.repo)
+        self.assertEqual(ws.load(self.repo)["halted"], {})
+        path = self.repo / ".agentkit" / "watch-state.json"
+        for bad in ([], "x", {"FEAT-001": 1}, {"FEAT-001": None}):
+            path.write_text(json.dumps({"halted": bad}), encoding="utf-8")
+            with self.assertRaises(ws.StateCorrupt):
+                ws.load(self.repo)
+
+    def test_signature_ignores_claims_uuid_and_expires(self) -> None:
+        t = self._task
+        a = self._engine_state("FEAT-001", "a1", {"TASK-001": t("build")}, claims=self._claims("TASK-001:build"))
+        b = {**a, "claims": self._claims("TASK-001:build"), "posted": "needs_info"}
+        self.assertNotEqual(a["claims"], b["claims"])
+        self.assertEqual(wi.progress_signature(self.repo, a), wi.progress_signature(self.repo, b))
+        # through the loop: calls that only re-claim jobs are no progress
+        steps = [{"set_feature": {"id": "FEAT-001", "claims": self._claims("TASK-001:build")}} for _ in range(4)]
+        self._set_feature(a)
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "build it", status="in_progress")
+            self.assertEqual(wi.drive_feature(self.repo, self.cfg, self._runner(steps), wr.RESUME_PROMPT("FEAT-001"),
+                                              now=self.now, inbox_id="a1", feature_id="FEAT-001"), "failed")
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn("no progress", self._state()["last_error"])
+
+    def test_signature_changes_with_new_commit_in_task_worktree(self) -> None:
+        t = self._task
+        st = self._engine_state("FEAT-001", "a1", {"TASK-001": t("build"), "TASK-009": t("build")})
+        before = wi.progress_signature(self.repo, st)  # no worktrees yet: must not raise
+        wt = self.repo / ".worktrees" / "TASK-001"
+        subprocess.run(["git", "worktree", "add", "-q", "-b", "task/TASK-001", str(wt)], cwd=self.repo, check=True,
+                       capture_output=True)
+        with_wt = wi.progress_signature(self.repo, st)
+        self.assertNotEqual(before, with_wt)
+        self.assertEqual(with_wt, wi.progress_signature(self.repo, st))
+        subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "wip"], cwd=wt, check=True, capture_output=True)
+        self.assertNotEqual(with_wt, wi.progress_signature(self.repo, st))
+        (self.repo / ".worktrees" / "TASK-009").mkdir()  # not a git worktree: contributes "", never raises
+        wi.progress_signature(self.repo, st)
+
+    def test_paused_stop_does_not_reset_failure_counter(self) -> None:
+        ws.record_failure(self.repo, "earlier", self.T0 - 1000, 300, 3)
+        steps = [{"set_feature": {"id": "FEAT-001", "inbox_id": "a1"}, "touch": ".agentkit/PAUSE"}]
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "build it")
+            wi.make_handler(self.repo, self.cfg, self._runner(steps), now=self.now)(wi.Action("start", inbox_id="a1"))
+        self.assertEqual(self._state()["consecutive_failures"], 1)
+
+    def test_handler_exception_reason_is_redacted_in_state_and_pause(self) -> None:
+        cfg = wi.WatchConfig(enabled=True, allowed_tools=self.TOOLS, max_consecutive_failures=1)
+        secret = "tok_abcdefgh1234.zyxwvu987654"
+
+        def boom(a: wi.Action) -> None:
+            raise RuntimeError(f"failed with password=hunter2hunter2 and {secret}")
+
+        import contextlib
+        import io
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "build it")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+                wi.run_forever(self.repo, cfg, once=True, sleep=lambda s: None, now=self.now, on_action=boom)
+        pause = (self.repo / ".agentkit" / "PAUSE").read_text(encoding="utf-8")
+        for text in (pause, self._state()["last_error"], err.getvalue()):
+            self.assertNotIn("hunter2hunter2", text)
+            self.assertNotIn(secret, text)
+        self.assertIn("[REDACTED]", pause)
 
     # -- handler actions
     def test_invalid_action_posts_needs_info_and_records_no_failure(self) -> None:

@@ -102,6 +102,9 @@ Exact allowlist strings per OS, the `--resume` mechanics after a reply, log form
 - The risk ceiling only stops merges: the product manager classifies risk *inside* the run, so a High request still costs a PM and architect call before it waits for the owner.
 - The lock file lives in the main checkout (found with `git rev-parse --git-common-dir`), so worktrees share it; two machines each have their own lock and rely on the Console's atomic claim.
 - Requeueing in the UI an item that already has a local feature: the watcher looks up a local feature by inbox id first and resumes it instead of starting a second one.
+- Budget reached at *start* time (no local feature yet): the watcher posts nothing, because `needs_info` would take the item off the queue. The item stays `queued` and the reason is in `.agentkit/watch-state.json` and `watch-inbox --status`. Acceptance check 11 ("the UI item says why") is therefore met only for a budget stop *during* a feature's run, not for one before the feature starts.
+- Two machines on one repo: an item in `in_progress` may have been claimed by the other machine's watcher. When a run fails before a local feature exists, the watcher posts `needs_info` (failure case "after the claim but before a feature was written") for an item that is `in_progress`, and that could overwrite the other watcher's status. One watcher per repo is the supported setup in v1.
+- A feature whose open tasks all wait for owner approval (`waiting-owner`) stops the watcher's calls for it and blocks new starts until the owner runs `feature approve <task>`. A watcher failure on a feature halts that feature (recorded in `watch-state.json`) until the owner runs `watch-inbox --resume`.
 
 ## Acceptance (owner can verify)
 1. Idle for an hour: no `claude` process, no cost entries.

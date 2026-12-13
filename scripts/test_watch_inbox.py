@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -216,6 +217,23 @@ elif mode == "garbage":
 elif mode == "exit3":
     print(json.dumps({"is_error": False, "result": "x", "total_cost_usd": 0.1}))
     sys.exit(3)
+elif mode == "badutf8":
+    sys.stdout.buffer.write(b'\\xff\\xfe not utf8\\n')
+elif mode == "nocost":
+    print(json.dumps({"is_error": False, "result": "x"}))
+elif mode == "nan":
+    print('{"is_error": false, "result": "x", "total_cost_usd": NaN}')
+elif mode == "neg":
+    print('{"is_error": false, "result": "x", "total_cost_usd": -3}')
+elif mode == "overflow":
+    print('{"is_error": false, "result": "x", "total_cost_usd": 1' + "0" * 400 + '}')
+elif mode == "deep":
+    print("[" * 100000)
+elif mode == "baddenials":
+    print(json.dumps({"is_error": False, "result": "x", "total_cost_usd": 0.1, "permission_denials": "oops"}))
+elif mode == "newline":
+    print(json.dumps({"is_error": False, "result": "x", "total_cost_usd": 0.1,
+        "permission_denials": [{"tool_name": "Bash", "tool_input": {"command": "a\\nb\\x1b[0m"}}]}))
 elif mode == "sleep":
     open(sys.argv[2], "w").write(str(os.getpid()))
     time.sleep(60)
@@ -295,9 +313,13 @@ class WatchRunnerTests(unittest.TestCase):
 
     def test_timeout_kills_process_and_reports(self) -> None:
         pidfile = self.dir / "pid"
-        r = wr.run_claude([self.fake, "sleep", str(pidfile)], self.dir, 1.5)
+        r = wr.run_claude([self.fake, "sleep", str(pidfile)], self.dir, 4)
         self.assertFalse(r.ok)
         self.assertTrue(r.timed_out)
+        self.assertFalse(r.cost_known)
+        deadline = time.time() + 5
+        while not pidfile.exists() and time.time() < deadline:
+            time.sleep(0.05)
         self.assertTrue(r.error)
         pid = int(pidfile.read_text())
         try:
@@ -305,6 +327,32 @@ class WatchRunnerTests(unittest.TestCase):
             self.fail("fake claude survived the timeout")
         except ProcessLookupError:
             pass
+
+    def test_invalid_utf8_and_deep_json_never_raise(self) -> None:
+        for mode in ("badutf8", "deep"):
+            with self.subTest(mode=mode):
+                r = wr.run_claude([self.fake, mode], self.dir, 30)
+                self.assertFalse(r.ok)
+                self.assertTrue(r.error)
+                self.assertFalse(r.cost_known)
+
+    def test_unknown_cost_is_flagged(self) -> None:
+        for mode in ("nocost", "nan", "neg", "overflow"):
+            with self.subTest(mode=mode):
+                r = wr.run_claude([self.fake, mode], self.dir, 20)
+                self.assertFalse(r.cost_known)
+                self.assertEqual(r.cost_usd, 0.0)
+        self.assertTrue(wr.run_claude([self.fake, "ok"], self.dir, 20).cost_known)
+        self.assertTrue(wr.run_claude([self.fake, "exit3"], self.dir, 20).cost_known)
+
+    def test_odd_denials_handled(self) -> None:
+        r = wr.run_claude([self.fake, "baddenials"], self.dir, 20)
+        self.assertTrue(r.ok)
+        self.assertEqual(r.denials, [])
+        r = wr.run_claude([self.fake, "newline"], self.dir, 20)
+        self.assertEqual(len(r.denials), 1)
+        self.assertNotIn("\n", r.denials[0])
+        self.assertNotIn("\x1b", r.denials[0])
 
     def test_non_json_output_is_failure(self) -> None:
         r = wr.run_claude([self.fake, "garbage"], self.dir, 20)

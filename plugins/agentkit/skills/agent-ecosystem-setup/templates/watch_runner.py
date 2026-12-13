@@ -59,6 +59,8 @@ def build_command(claude_bin: str, prompt: str, allowed_tools: list[str], budget
 
 @dataclass
 class RunResult:
+    """Outcome of one call. When cost_known is False (missing/garbled cost, timeout, no JSON),
+    cost_usd stays 0.0 and the CALLER must charge the full per-call budget cap instead."""
     ok: bool
     cost_usd: float = 0.0
     is_error: bool = False
@@ -66,17 +68,22 @@ class RunResult:
     denials: list = field(default_factory=list)
     text: str = ""
     error: str = ""
+    cost_known: bool = True
+
+
+def _clean(x: object) -> str:
+    return "".join(c if c.isprintable() else " " for c in str(x))[:200]
 
 
 def _denial(d: object) -> str:
     if not isinstance(d, dict):
-        return str(d)[:200]
+        return _clean(d)
     inp = d.get("tool_input")
     if isinstance(inp, dict):
         summary = inp.get("command") or inp.get("file_path") or inp.get("path") or json.dumps(inp, sort_keys=True)
     else:
         summary = inp if inp is not None else ""
-    return f"{d.get('tool_name', '?')}: {str(summary)[:200]}"
+    return f"{_clean(d.get('tool_name', '?'))}: {_clean(summary)}"
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
@@ -89,7 +96,7 @@ def _kill_group(proc: subprocess.Popen) -> None:
 def run_claude(cmd: list[str], cwd: Path, timeout_s: float) -> RunResult:
     try:
         proc = subprocess.Popen(cmd, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+                                stderr=subprocess.PIPE, start_new_session=True)
     except (OSError, ValueError) as e:
         return RunResult(ok=False, error=f"cannot start claude: {e}")
     try:
@@ -100,30 +107,39 @@ def run_claude(cmd: list[str], cwd: Path, timeout_s: float) -> RunResult:
             proc.communicate(timeout=5)
         except Exception:
             pass
-        return RunResult(ok=False, timed_out=True, error=f"timed out after {timeout_s}s")
+        return RunResult(ok=False, timed_out=True, cost_known=False, error=f"timed out after {timeout_s}s")
     except BaseException:
         _kill_group(proc)
         raise
     _kill_group(proc)  # reap stragglers left in the group
+    out = out.decode("utf-8", errors="replace")
+    err = err.decode("utf-8", errors="replace")
     try:
         data = json.loads(out)
-    except ValueError:
+    except (ValueError, RecursionError):
         data = None
     if not isinstance(data, dict):
-        tail = (err or out or "").strip()[-200:]
-        return RunResult(ok=False, error=f"non-JSON output (exit {proc.returncode}): {tail}")
+        tail = _clean((err or out or "").strip()[-200:])
+        return RunResult(ok=False, cost_known=False, error=f"non-JSON output (exit {proc.returncode}): {tail}")
+    cost_known = True
+    raw = data.get("total_cost_usd")
     try:
-        cost = float(data.get("total_cost_usd") or 0.0)
-    except (TypeError, ValueError):
+        if raw is None or isinstance(raw, bool):
+            raise ValueError("no cost")
+        cost = float(raw)
+    except (TypeError, ValueError, OverflowError):
         cost = 0.0
-    if not math.isfinite(cost) or cost < 0:
+        cost_known = False
+    if cost_known and (not math.isfinite(cost) or cost < 0):
         cost = 0.0
+        cost_known = False
     is_error = bool(data.get("is_error"))
-    denials = [_denial(d) for d in (data.get("permission_denials") or [])]
+    raw_den = data.get("permission_denials")
+    denials = [_denial(d) for d in raw_den] if isinstance(raw_den, list) else []
     text = str(data.get("result") or "")
     error = ""
     if proc.returncode != 0:
         error = f"claude exited {proc.returncode}"
     elif is_error:
         error = f"claude reported an error: {text[:200] or data.get('subtype') or 'unknown'}"
-    return RunResult(ok=not error, cost_usd=cost, is_error=is_error, denials=denials, text=text, error=error)
+    return RunResult(ok=not error, cost_usd=cost, is_error=is_error, denials=denials, text=text, error=error, cost_known=cost_known)

@@ -97,10 +97,15 @@ class RunResult:
     text: str = ""
     error: str = ""
     cost_known: bool = True
+    denied_tools: list = field(default_factory=list)  # tool names only (no arguments), for the log line
 
 
-def _clean(x: object) -> str:
-    return "".join(c if c.isprintable() else " " for c in str(x))[:200]
+def _clean(x: object, limit: int = 200) -> str:
+    """Control characters (ANSI escapes, CR/LF, BEL) become spaces; trimmed to `limit`."""
+    return "".join(c if c.isprintable() else " " for c in str(x))[:limit]
+
+
+MAX_TEXT = 2000
 
 
 def _denial(d: object) -> str:
@@ -190,10 +195,13 @@ def run_claude(cmd: list[str], cwd: Path, timeout_s: float) -> RunResult:
     is_error = bool(data.get("is_error"))
     raw_den = data.get("permission_denials")
     denials = [_denial(d) for d in raw_den] if isinstance(raw_den, list) else []
-    text = str(data.get("result") or "")
+    denied_tools = [_clean(d.get("tool_name", "?"), 64) if isinstance(d, dict) else "?" for d in raw_den] \
+        if isinstance(raw_den, list) else []
+    text = _clean(data.get("result") or "", MAX_TEXT)  # model output: may quote the requirement or carry ANSI
     error = ""
     if proc.returncode != 0:
         error = f"claude exited {proc.returncode}"
     elif is_error:
-        error = f"claude reported an error: {text[:200] or data.get('subtype') or 'unknown'}"
-    return RunResult(ok=not error, cost_usd=cost, is_error=is_error, denials=denials, text=text, error=error, cost_known=cost_known)
+        error = _clean(f"claude reported an error: {text[:200] or data.get('subtype') or 'unknown'}", 300)
+    return RunResult(ok=not error, cost_usd=cost, is_error=is_error, denials=denials, text=text, error=error,
+                     cost_known=cost_known, denied_tools=denied_tools)

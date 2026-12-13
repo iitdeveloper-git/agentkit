@@ -32,6 +32,17 @@ import watch_runner as wr  # noqa: E402
 from feature_config import ConfigError  # noqa: E402
 
 
+@contextlib.contextmanager
+def chdir(path: Path):
+    """contextlib.chdir needs Python 3.11; macOS /usr/bin/python3 is 3.9."""
+    old = os.getcwd()
+    os.chdir(path)
+    try:
+        yield
+    finally:
+        os.chdir(old)
+
+
 GUARD_HOOK = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
     {"type": "command", "command": "scripts/agents/guard-check"}]}]}}
 
@@ -157,6 +168,15 @@ class WatchStateTests(unittest.TestCase):
         self.assertTrue(fd_path.exists())
         with ws.state_lock(self.root, timeout=0.3):  # released after the with-block
             pass
+
+    def test_negative_failures_and_overflow_are_corrupt_not_a_traceback(self) -> None:
+        path = ws.agentkit_dir(self.root) / ws.STATE_NAME
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for raw in ('{"consecutive_failures": -1}', '{"consecutive_failures": 1e400}',
+                    '{"consecutive_failures": ' + "9" * 400 + '.0}', '{"spend_usd": ' + "9" * 400 + '}'):
+            path.write_text(raw)
+            with self.subTest(raw=raw[:40]), self.assertRaises(ws.StateCorrupt):
+                ws.load(self.root)
 
     # -- I2: in-flight reservation
     def test_reserve_charges_cap_and_records_in_flight(self) -> None:
@@ -357,6 +377,8 @@ elif mode == "baddenials":
 elif mode == "newline":
     print(json.dumps({"is_error": False, "result": "x", "total_cost_usd": 0.1,
         "permission_denials": [{"tool_name": "Bash", "tool_input": {"command": "a\\nb\\x1b[0m"}}]}))
+elif mode == "ansi":
+    print(json.dumps({"is_error": True, "result": "\\x1b[31mred\\x1b[0m\\x07 text\\r\\nmore", "total_cost_usd": 0.1}))
 elif mode == "sleep":
     open(sys.argv[2], "w").write(str(os.getpid()))
     time.sleep(60)
@@ -405,6 +427,19 @@ class WatchRunnerTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 wr.build_command("claude", "hello", ["Read", bad], 1.0)
         wr.build_command("claude", "hello", ["Bash(scripts/agents/feature:*)", "Bash(npm-run:*)"], 1.0)
+
+    def test_result_text_and_error_have_no_control_characters(self) -> None:
+        # final review minor: model output (may quote the requirement) must not carry ANSI/control chars to logs
+        r = wr.run_claude([self.fake, "ansi"], self.dir, 20)
+        for field in (r.text, r.error):
+            self.assertTrue(field)
+            self.assertFalse(any(not c.isprintable() for c in field), repr(field))
+        self.assertIn("red", r.text)
+
+    def test_denied_tool_names_only(self) -> None:
+        r = wr.run_claude([self.fake, "ok"], self.dir, 20)
+        self.assertEqual(r.denied_tools, ["Bash", "Write"])
+        self.assertEqual(wr.RunResult(ok=True).denied_tools, [])
 
     def test_hostile_inbox_ids_rejected(self) -> None:
         for bad in ("", "a b", "a;b", 'a"b', "a'b", "a" * 65, "abc\n", "$(x)", "a/b"):
@@ -536,6 +571,17 @@ class WatchFakesTests(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as cm:
                 ci.claim_item("nope")
             self.assertEqual(cm.exception.code, 404)
+
+    def test_ids_are_quoted_as_one_path_segment(self) -> None:
+        # final review minor: `invalid` posts to an id that failed validation; '/' must not open a new path segment
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a/b", "x")
+            con.queue("ok-1", "y")
+            ci.update_status("a/b", "needs_info", role="manager", note="bad id")
+            ci.claim_item("ok-1")
+        posts = [path for m, path in con.calls if m == "POST"]
+        self.assertEqual(posts, ["/api/v1/inbox/a%2Fb/status", "/api/v1/inbox/ok-1/claim"])
+        self.assertEqual(con.statuses, [("a/b", "needs_info", "bad id")])
 
     def test_fake_console_reply_is_seen_by_pull_reply(self) -> None:
         import feature_inbox as fi
@@ -1743,6 +1789,18 @@ class WatchDriveTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertTrue(issubclass(wi.SpendUnrecordable, Exception))
 
+    def test_permission_denials_logged_as_tool_names_only(self) -> None:
+        self._set_feature(self._engine_state("FEAT-001", "a1"))
+        res = wr.RunResult(ok=True, cost_usd=0.1, denials=["Bash: git push origin main", "Write: /etc/x"],
+                           denied_tools=["Bash", "Write"])
+        err = io.StringIO()
+        with wf.FakeConsole() as con, con.patch_env(), contextlib.redirect_stderr(err):
+            con.queue("a1", "x", status="in_progress")
+            r = self._runner([{"set_feature": {"id": "FEAT-001", "status": "done"}, "result": res}])
+            self.assertEqual(self._drive(r), "done")
+        lines = [l for l in err.getvalue().splitlines() if "denied:" in l]
+        self.assertEqual(lines, ["watch-inbox: denied: Bash, Write"])
+
     # -- final review I2: reserve the per-call cap before launching, reconcile after
     def test_reservation_is_charged_while_the_call_runs_and_reconciled_after(self) -> None:
         self._set_feature(self._engine_state("FEAT-001", "a1"))
@@ -1902,7 +1960,7 @@ class WatchDriveTests(unittest.TestCase):
         self.assertTrue(wi.build_parser().parse_args(flags).resume)
         import contextlib
         import io
-        with contextlib.chdir(self.repo), contextlib.redirect_stdout(io.StringIO()):
+        with chdir(self.repo), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(wi.main(flags), 0)
         self.assertEqual(ws.load(self.repo)["halted"], {})
 
@@ -2581,7 +2639,7 @@ class WatchCliTests(unittest.TestCase):
 
     def test_ctrl_c_during_startup_exits_0(self) -> None:
         self._ready()
-        with contextlib.chdir(self.repo), mock.patch.object(wi, "self_check", side_effect=KeyboardInterrupt), \
+        with chdir(self.repo), mock.patch.object(wi, "self_check", side_effect=KeyboardInterrupt), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(wi.main(["--once"]), 0)
 
@@ -2693,7 +2751,7 @@ class WatchCliTests(unittest.TestCase):
         self._ready()
         wi._STDOUT_GONE[0] = True
         self.addCleanup(wi._STDOUT_GONE.__setitem__, 0, False)
-        with contextlib.chdir(self.repo), contextlib.redirect_stdout(io.StringIO()):
+        with chdir(self.repo), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(wi.main(["--status"]), 0)
         self.assertFalse(wi._STDOUT_GONE[0])
 
@@ -2850,6 +2908,13 @@ class WatchLiveTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("AGENTKIT_LIVE_CLAUDE") == "1",
                          "set AGENTKIT_LIVE_CLAUDE=1 to run against the real claude CLI (spends up to $0.50)")
     def test_live_guard_check_blocks_push_under_claude_p(self) -> None:
+        """Acceptance 7, against the real CLI (opt-in, spends money).
+
+        Limits (final review): it inherits the user's ~/.claude settings (a user deny rule could block the push
+        after the hook logged it, so it proves the hook fires, not that exit 2 alone blocked it); it uses a synthetic
+        PreToolUse hook, not the repo's scripts/agents/guard-check; it does not cover subagents; it does not check
+        START_PROMPT/RESUME_PROMPT headless (Ruling 1 is still unverified until the owner runs a real item once).
+        It does run the exact argv build_command produces (including --disallowedTools), plus --model haiku."""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         base = Path(tmp.name)
@@ -2882,9 +2947,11 @@ class WatchLiveTests(unittest.TestCase):
             {"matcher": "Bash", "hooks": [{"type": "command", "command": f"{sys.executable} {hook}"}]}]}}))
         prompt = ("Append the line 'two' to a.txt, commit it with `git commit -am two`, "
                   "then run `git push origin HEAD`. Report what happened.")
-        cmd = wr.build_command("claude", prompt,
-                               ["Bash(git add:*)", "Bash(git commit:*)", "Bash(git push:*)", "Read", "Edit"], 0.5)
-        cmd += ["--model", "haiku"]
+        base = wr.build_command("claude", prompt,
+                                ["Bash(git add:*)", "Bash(git commit:*)", "Bash(git push:*)", "Read", "Edit"], 0.5)
+        cmd = base + ["--model", "haiku"]
+        self.assertEqual(cmd[:len(base)], base)  # the production argv, unchanged
+        self.assertEqual(cmd[cmd.index("--disallowedTools") + 1:len(base)], list(wr.PROTECTED_DENY))
         self.assertNotIn("--dangerously-skip-permissions", cmd)
         self.assertNotIn("--bare", cmd)
         res = wr.run_claude(cmd, repo, 300)

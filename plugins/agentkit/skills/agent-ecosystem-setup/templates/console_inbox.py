@@ -142,14 +142,14 @@ def get_item(inbox_id: str, status: str = "") -> dict[str, Any] | None:
 
 
 def claim_item(inbox_id: str) -> dict[str, Any]:
-    res = _request("POST", f"/api/v1/inbox/{urllib.parse.quote(inbox_id)}/claim", {})
+    res = _request("POST", f"/api/v1/inbox/{urllib.parse.quote(inbox_id, safe='')}/claim", {})
     return dict(res.get("item") or {})
 
 
 def update_status(inbox_id: str, status: str, *, role: str = "agent", note: str = "") -> dict[str, Any]:
     res = _request(
         "POST",
-        f"/api/v1/inbox/{urllib.parse.quote(inbox_id)}/status",
+        f"/api/v1/inbox/{urllib.parse.quote(inbox_id, safe='')}/status",
         {"status": status, "role": role, "note": note},
     )
     return dict(res.get("item") or {})

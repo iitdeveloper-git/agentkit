@@ -807,6 +807,8 @@ def _drive(root: Path, cfg: WatchConfig, runner: Runner, first_prompt: str, *, n
             return "paused"
         result = runner(prompt, budget, remaining)
         calls += 1
+        if result.denied_tools:  # spec: log permission denials (tool names only: arguments may hold secrets)
+            print(f"watch-inbox: denied: {', '.join(result.denied_tools)}", file=sys.stderr, flush=True)
         # Ruling 5: an unknown cost is charged as the full per-call cap (conservative, not measured)
         cost = result.cost_usd if result.cost_known else budget
         unrecorded = _charge(root, lambda: watch_state.reconcile_spend(root, budget, cost, today),

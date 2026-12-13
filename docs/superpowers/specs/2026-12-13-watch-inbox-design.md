@@ -78,6 +78,17 @@ watch:
   allowed_tools: []   # filled by setup; owner reviews
 ```
 
+**CLI and exit codes:** `watch-inbox [--once] [--dry-run]`, `watch-inbox --status` (read-only, takes no lock), `watch-inbox --resume` (owner: clears PAUSE, the failure counter, cooldown and halted features under the state lock; cannot be combined with other flags). Exit codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | ok (also Ctrl-C, and a closed stdout during dry-run) |
+| 1 | an `--once` poll errored (for example the Console was unreachable) |
+| 2 | self-check failed (each problem printed; nothing launched) |
+| 3 | already running (single-instance lock held) |
+| 4 | config/state error: bad `ecosystem.yaml`, not a git repo, corrupt or busy `watch-state.json`, or a failure that could not be recorded |
+| 64 | usage error |
+
 **Rollout:** `--dry-run` first (prints "would start feature for item X", spends nothing, is the default for the first run), then enabled on one repo (sendrin) at Low risk, then widened.
 
 ## Console side (v1.1, optional)

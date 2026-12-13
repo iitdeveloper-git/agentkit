@@ -10,20 +10,28 @@
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import math
 import os
 import tempfile
+import time
 from pathlib import Path
 
 STATE_NAME = "watch-state.json"
 PAUSE_NAME = "PAUSE"
+STATE_LOCK_NAME = "watch-state.lock"
+STATE_LOCK_TIMEOUT_S = 5.0
 EMPTY_REASON = "paused (no reason given)"
 
 
 class StateCorrupt(Exception):
     """watch-state.json exists but cannot be parsed. Fail closed: never reset the spend counter."""
+
+
+class StateBusy(StateCorrupt):
+    """The state lock stayed held past the timeout. A subclass of StateCorrupt so every caller fails closed."""
 
 
 class AlreadyRunning(Exception):
@@ -56,6 +64,32 @@ def acquire_lock(root: Path) -> int:
 
 def agentkit_dir(root: Path) -> Path:
     return Path(root) / ".agentkit"
+
+
+@contextlib.contextmanager
+def state_lock(root: Path, timeout: float = STATE_LOCK_TIMEOUT_S):
+    """Short-lived exclusive lock around one load-modify-save of watch-state.json (and PAUSE).
+
+    Lives next to the file it guards (agentkit_dir(root), the same `root` load/save use; callers pass the main
+    checkout). Separate from the single-instance lock. Not re-entrant: never nest it, and never hold it across a
+    claude or network call. Raises StateBusy after `timeout` seconds."""
+    d = agentkit_dir(root)
+    d.mkdir(parents=True, exist_ok=True)
+    fd = os.open(d / STATE_LOCK_NAME, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        os.set_inheritable(fd, False)
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise StateBusy(f"{d / STATE_NAME} is busy (lock {STATE_LOCK_NAME} held for over {timeout:g} s)") from None
+                time.sleep(0.02)
+        yield
+    finally:
+        os.close(fd)  # closing releases the flock
 
 
 def _default() -> dict:
@@ -118,46 +152,51 @@ def add_spend(root: Path, usd: float, today: str) -> float:
     usd = float(usd)
     if not math.isfinite(usd) or usd < 0:
         raise ValueError("usd must be finite and non-negative")
-    state = load(root)
-    if state["date"] != today:
-        state["date"] = today
-        state["spend_usd"] = 0.0
-    state["spend_usd"] = float(state["spend_usd"]) + float(usd)
-    save(root, state)
+    with state_lock(root):
+        state = load(root)
+        if state["date"] != today:
+            state["date"] = today
+            state["spend_usd"] = 0.0
+        state["spend_usd"] = float(state["spend_usd"]) + float(usd)
+        save(root, state)
     return state["spend_usd"]
 
 
 def record_failure(root: Path, reason: str, now: float, cooldown_s: int, limit: int) -> bool:
-    state = load(root)
-    state["consecutive_failures"] += 1
-    state["cooldown_until"] = float(now) + cooldown_s
-    state["last_error"] = reason
-    save(root, state)
-    if state["consecutive_failures"] >= limit:
-        _atomic_write(root, PAUSE_NAME, (reason.strip() or EMPTY_REASON) + "\n")
-        return True
+    with state_lock(root):
+        state = load(root)
+        state["consecutive_failures"] += 1
+        state["cooldown_until"] = float(now) + cooldown_s
+        state["last_error"] = reason
+        save(root, state)
+        if state["consecutive_failures"] >= limit:
+            _atomic_write(root, PAUSE_NAME, (reason.strip() or EMPTY_REASON) + "\n")
+            return True
     return False
 
 
 def record_success(root: Path) -> None:
-    state = load(root)
-    state["consecutive_failures"] = 0
-    state["cooldown_until"] = 0.0
-    state["last_error"] = ""
-    save(root, state)
+    with state_lock(root):
+        state = load(root)
+        state["consecutive_failures"] = 0
+        state["cooldown_until"] = 0.0
+        state["last_error"] = ""
+        save(root, state)
 
 
 def halt(root: Path, feature_id: str, reason: str) -> None:
     """The watcher stops driving this feature until the owner resumes it (unhalt_all)."""
-    state = load(root)
-    state["halted"][str(feature_id)] = str(reason)
-    save(root, state)
+    with state_lock(root):
+        state = load(root)
+        state["halted"][str(feature_id)] = str(reason)
+        save(root, state)
 
 
 def unhalt_all(root: Path) -> None:
-    state = load(root)
-    state["halted"] = {}
-    save(root, state)
+    with state_lock(root):
+        state = load(root)
+        state["halted"] = {}
+        save(root, state)
 
 
 def paused(root: Path) -> str | None:

@@ -6,7 +6,9 @@
 """watch-inbox: poll the Console inbox and drive features with `claude -p` (stdlib only, fails closed).
 
 Usage: watch-inbox [--once] [--dry-run] | --status | --resume
-Exit codes: 0 ok, 1 an --once iteration errored, 2 self-check failed, 3 already running, 4 config/state error.
+Exit codes: 0 ok (also Ctrl-C, and a closed stdout in dry-run), 1 an --once poll errored, 2 self-check failed,
+3 already running, 4 config/state error (bad ecosystem.yaml, not a git repo, corrupt or busy watch-state.json,
+or a failure that could not be recorded), 64 usage error.
 """
 
 from __future__ import annotations
@@ -706,10 +708,10 @@ def make_handler(root: Path, cfg: WatchConfig, runner: Runner | None = None, *,
 
 # ---------------------------------------------------------------- CLI (Task 9)
 
-EXIT_SELF_CHECK, EXIT_RUNNING, EXIT_CONFIG = 2, 3, 4
+EXIT_SELF_CHECK, EXIT_RUNNING, EXIT_CONFIG, EXIT_USAGE = 2, 3, 4, 64
 DISABLED_LINE = ("watch.enabled is false: running in dry-run; set watch.enabled: true in ecosystem.yaml "
                  "to run for real")
-_BUDGET_KEY = re.compile(r"(\s*)(budget|daily_usd_soft_cap|max_run_hours_per_night)\s*:")
+_STDOUT_GONE = [False]  # set by the dry-run printer when stdout is closed (e.g. `| head -1`)
 
 
 def _err(msg: str) -> None:
@@ -717,28 +719,15 @@ def _err(msg: str) -> None:
 
 
 def budget_warnings(root: Path) -> list[str]:
-    """Budget keys the shared YAML parser silently ignored because of their indentation. Never raises."""
+    """Warn when there is no top-level `budget:` but an indented one: the shared YAML parser ignores it silently
+    and the default cap applies. Never raises."""
     try:
-        text = (Path(root) / "ecosystem.yaml").read_text(encoding="utf-8")
-        budget = parse_yaml_subset(text).get("budget")
+        lines = (Path(root) / "ecosystem.yaml").read_text(encoding="utf-8").splitlines()
     except Exception:
         return []
-    budget = budget if isinstance(budget, dict) else {}
-    out: list[str] = []
-    for line in text.splitlines():
-        m = _BUDGET_KEY.match(line)
-        if not m:
-            continue
-        indent, key = len(m.group(1)), m.group(2)
-        if key == "budget" and indent:
-            w = "budget: is indented; it must start at column 0 or its values are ignored"
-        elif key != "budget" and key not in budget:
-            w = f"budget.{key} was not read (indent it exactly 2 spaces under budget:); the default applies"
-        else:
-            continue
-        if w not in out:
-            out.append(w)
-    return out
+    top = any(re.match(r"budget\s*:", line) for line in lines)
+    indented = any(re.match(r"[ \t]+budget\s*:", line) for line in lines)
+    return ["budget: is indented; it must start at column 0 or its values are ignored"] if indented and not top else []
 
 
 def _load_cfg(root: Path) -> WatchConfig:
@@ -774,8 +763,10 @@ def cmd_status(root: Path) -> int:
     print(f"spend today (UTC): ${spend:.2f} of {cap}")
     print(f"consecutive failures: {st['consecutive_failures']}")
     until = st["cooldown_until"]
-    if not math.isfinite(until) or until > t:
-        print(f"cooling down until {until if not math.isfinite(until) else datetime.fromtimestamp(until, timezone.utc).isoformat(timespec='seconds')}")
+    if not math.isfinite(until):
+        print("cooling down until n/a")
+    elif until > t:
+        print(f"cooling down until {datetime.fromtimestamp(until, timezone.utc).isoformat(timespec='seconds')}")
     if st["last_error"]:
         print(f"last error: {st['last_error']}")
     print("halted features:" + ("" if st["halted"] else " none"))
@@ -787,39 +778,74 @@ def cmd_status(root: Path) -> int:
 def cmd_resume(root: Path) -> int:
     """Owner command (Ruling 12): clear PAUSE, the failure counter, cooldown and every halted feature.
 
+    Everything is cleared under ONE hold of the state lock (StateBusy after its timeout -> exit 4).
     Never resets the spend counter; a corrupt state file is left alone (StateCorrupt -> exit 4)."""
-    st = watch_state.load(root)
-    pause = watch_state.agentkit_dir(root) / watch_state.PAUSE_NAME
-    reason = watch_state.paused(root) if (pause.exists() or pause.is_symlink()) else None
-    cleared = []
-    if reason is not None:
-        cleared.append(f"cleared PAUSE ({reason})")
-    if st["consecutive_failures"]:
-        cleared.append(f"cleared {st['consecutive_failures']} consecutive failures")
-    if st["cooldown_until"] > time.time() or not math.isfinite(st["cooldown_until"]):
-        cleared.append("cleared cooldown")
-    cleared += [f"cleared halt on {fid} ({why})" for fid, why in sorted(st["halted"].items())]
-    st.update(consecutive_failures=0, cooldown_until=0.0, last_error="", halted={})
-    watch_state.save(root, st)
-    if reason is not None:  # last: if removing PAUSE fails, the watcher stays paused (fail closed)
-        pause.unlink()
+    with watch_state.state_lock(root):
+        st = watch_state.load(root)
+        pause = watch_state.agentkit_dir(root) / watch_state.PAUSE_NAME
+        reason = watch_state.paused(root) if (pause.exists() or pause.is_symlink()) else None
+        cleared = []
+        if reason is not None:
+            cleared.append(f"cleared PAUSE ({reason})")
+        if st["consecutive_failures"]:
+            cleared.append(f"cleared {st['consecutive_failures']} consecutive failures")
+        if st["cooldown_until"] > time.time() or not math.isfinite(st["cooldown_until"]):
+            cleared.append("cleared cooldown")
+        cleared += [f"cleared halt on {fid} ({why})" for fid, why in sorted(st["halted"].items())]
+        st.update(consecutive_failures=0, cooldown_until=0.0, last_error="", halted={})
+        watch_state.save(root, st)
+        if reason is not None:  # last: if removing PAUSE fails, the watcher stays paused (fail closed)
+            pause.unlink()
     for line in cleared or ["nothing to clear"]:
         print(line)
     return 0
 
 
-def _dry_run_printer() -> Callable[[Action], None]:
-    """on_action for dry-run: prints what a live run would do; never posts, never launches claude."""
+def _answerable(root: Path, first: str) -> list[str]:
+    """Every waiting-ceo feature with a CEO reply (dry-run only; reads the Console). Falls back to `first`."""
+    try:
+        ids = [str(f["id"]) for f in feature_state.all_features(feature_state.main_root(root))
+               if f.get("status") == "waiting-ceo" and feature_inbox.pull_reply(f)]
+    except Exception:
+        ids = []
+    return ids or [first]
+
+
+def _dry_line(root: Path, a: Action) -> str:
+    if a.kind == "start":
+        return f"would start feature for {a.inbox_id}"
+    if a.kind == "resume":
+        return f"would resume {a.feature_id}"
+    if a.kind == "answer":
+        return "\n".join(f"would answer {fid}" for fid in _answerable(root, a.feature_id))
+    return f"would mark {a.inbox_id} needs_info ({a.reason})"
+
+
+def _dry_run_printer(root: Path) -> Callable[[Action], None]:
+    """on_action for dry-run: prints what a live run would do; never posts, never launches claude.
+    A closed stdout stops the loop cleanly (raises _Stop, so run_forever returns 0 and records no failure)."""
     last = [""]
 
     def show(a: Action) -> None:
-        line = {"start": f"would start feature for {a.inbox_id}", "resume": f"would resume {a.feature_id}",
-                "answer": f"would answer {a.feature_id}"}.get(a.kind, f"would mark {a.inbox_id} needs_info ({a.reason})")
-        if line != last[0]:
-            last[0] = line
+        line = _dry_line(root, a)
+        if line == last[0]:
+            return
+        last[0] = line
+        try:
             print(line, flush=True)
+        except OSError:
+            _STDOUT_GONE[0] = True
+            raise _Stop() from None
 
     return show
+
+
+def _silence_stdout() -> None:
+    """After a broken pipe: point fd 1 at /dev/null so the interpreter's exit flush cannot complain."""
+    try:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    except Exception:
+        pass
 
 
 def _no_emit(*_a, **_k) -> None:
@@ -833,7 +859,7 @@ def cmd_watch(root: Path, cfg: WatchConfig, once: bool, dry_run: bool) -> int:
             print(DISABLED_LINE, flush=True)
         for p in self_check(root, _claude_bin(), cfg.allowed_tools):
             print(f"warning: a live run would refuse to start: {p}", file=sys.stderr, flush=True)
-        return run_forever(root, cfg, once=once, on_action=_dry_run_printer(), emit_fn=_no_emit)
+        return run_forever(root, cfg, once=once, on_action=_dry_run_printer(root), emit_fn=_no_emit)
     problems = self_check(root, _claude_bin(), cfg.allowed_tools)
     if problems:
         _err("self-check failed; not starting:")
@@ -851,8 +877,15 @@ def cmd_watch(root: Path, cfg: WatchConfig, once: bool, dry_run: bool) -> int:
     return rc
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str):  # usage errors exit 64, never 2 (2 means "self-check failed")
+        self.print_usage(sys.stderr)
+        print(f"{self.prog}: error: {message}", file=sys.stderr, flush=True)
+        raise SystemExit(EXIT_USAGE)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="watch-inbox", description="Run queued Console inbox items with claude -p.")
+    p = _Parser(prog="watch-inbox", description="Run queued Console inbox items with claude -p.")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--status", action="store_true", help="print pause, spend, failures and halted features")
     mode.add_argument("--resume", action="store_true",
@@ -863,19 +896,31 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.resume and (args.once or args.dry_run):
+        parser.error("--resume cannot be combined with --once or --dry-run")
     try:
         root = feature_state.main_root(Path.cwd())
         if args.resume:
             return cmd_resume(root)
         if args.status:
             return cmd_status(root)
-        return cmd_watch(root, _load_cfg(root), args.once, args.dry_run)
+        rc = cmd_watch(root, _load_cfg(root), args.once, args.dry_run)
+        if _STDOUT_GONE[0]:
+            _silence_stdout()
+        return rc
     except KeyboardInterrupt:
+        return 0
+    except BrokenPipeError:  # stdout closed by the reader (e.g. `| head -1`): nothing ran unrecorded
+        _silence_stdout()
         return 0
     except watch_state.AlreadyRunning as exc:
         _err(str(exc))
         return EXIT_RUNNING
+    except watch_state.StateBusy as exc:
+        _err(f"{exc}; another watch-inbox process is writing it, try again")
+        return EXIT_CONFIG
     except watch_state.StateCorrupt as exc:
         _err(f"state corrupt: {exc}")
         return EXIT_CONFIG

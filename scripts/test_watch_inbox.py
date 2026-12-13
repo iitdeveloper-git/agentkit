@@ -100,6 +100,44 @@ class WatchStateTests(unittest.TestCase):
                 ws.load(self.root)
             self.assertEqual(path.read_bytes(), raw)
 
+    def test_state_lock_serialises_concurrent_add_spend_and_unhalt_all(self) -> None:
+        import threading
+        ws.save(self.root, {**ws.load(self.root), "date": "2026-12-13"})
+        barrier = threading.Barrier(60)
+        errors: list[BaseException] = []
+
+        def work(fn) -> None:
+            try:
+                barrier.wait()
+                fn()
+            except BaseException as exc:  # pragma: no cover - reported below
+                errors.append(exc)
+
+        jobs = [lambda: ws.add_spend(self.root, 0.25, "2026-12-13") for _ in range(50)]
+        jobs += [lambda: ws.unhalt_all(self.root) for _ in range(5)]
+        jobs += [lambda i=i: ws.halt(self.root, f"FEAT-{i:03d}", "x") for i in range(5)]
+        threads = [threading.Thread(target=work, args=(j,)) for j in jobs]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+        self.assertEqual(errors, [])
+        self.assertEqual(ws.load(self.root)["spend_usd"], 12.5)  # 50 x 0.25, exact in binary: no lost update
+
+    def test_state_lock_times_out_with_state_busy(self) -> None:
+        self.assertTrue(issubclass(ws.StateBusy, ws.StateCorrupt))  # callers that fail closed on corrupt also do on busy
+        with ws.state_lock(self.root):
+            t0 = time.monotonic()
+            with self.assertRaises(ws.StateBusy) as ctx:
+                with ws.state_lock(self.root, timeout=0.3):
+                    pass
+            self.assertGreaterEqual(time.monotonic() - t0, 0.3)
+        self.assertIn("busy", str(ctx.exception))
+        fd_path = ws.agentkit_dir(self.root) / ws.STATE_LOCK_NAME
+        self.assertTrue(fd_path.exists())
+        with ws.state_lock(self.root, timeout=0.3):  # released after the with-block
+            pass
+
     def test_add_spend_rejects_nan_and_negative(self) -> None:
         for bad in (float("nan"), float("inf"), -0.01):
             with self.assertRaises(ValueError):
@@ -2194,14 +2232,110 @@ class WatchCliTests(unittest.TestCase):
             self.assertEqual(wi.main(["--once"]), 0)
 
     def test_misindented_budget_key_warns_on_stderr(self) -> None:
-        self._ready(enabled=False, extra="budget:\n   daily_usd_soft_cap: 2\n")
+        self._ready(enabled=False, extra=" budget:\n  daily_usd_soft_cap: 2\n")
         res = self._cli("--status")
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("warning: budget.daily_usd_soft_cap", res.stderr)
+        self.assertIn("warning: budget: is indented", res.stderr)
         self.assertIn("$10.00", res.stdout)  # the default cap is what applies
         self._ready(enabled=False, extra="budget:\n  daily_usd_soft_cap: 2\n")
         res = self._cli("--status")
         self.assertNotIn("warning", res.stderr)
+
+    def test_budget_key_under_another_section_does_not_warn(self) -> None:
+        self._ready(enabled=False, extra="budget:\n  daily_usd_soft_cap: 2\nreview:\n  budget: 5\n")
+        res = self._cli("--status")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("warning", res.stderr)
+        self.assertIn("$2.00", res.stdout)
+
+    # -- review fixes (I1, M1-M7)
+    def test_resume_waits_for_held_state_lock_then_succeeds(self) -> None:
+        import fcntl
+        self._ready()
+        ws.halt(self.repo, "FEAT-001", "boom")
+        fd = os.open(ws.agentkit_dir(self.repo) / ws.STATE_LOCK_NAME, os.O_CREAT | os.O_RDWR)
+        self.addCleanup(lambda: os.close(fd) if fd_open[0] else None)
+        fd_open = [True]
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        proc = subprocess.Popen([sys.executable, "-B", str(TEMPLATES / "watch_inbox.py"), "--resume"], cwd=self.repo,
+                                env=self._env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                stdin=subprocess.DEVNULL)
+        time.sleep(1.0)
+        self.assertIsNone(proc.poll())  # still waiting for the state lock: it did not skip the write
+        self.assertIn("FEAT-001", ws.load(self.repo)["halted"])
+        os.close(fd)
+        fd_open[0] = False
+        out, err = proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertIn("cleared halt on FEAT-001", out)
+        self.assertEqual(ws.load(self.repo)["halted"], {})
+
+    def test_resume_fails_clearly_when_state_lock_stays_busy(self) -> None:
+        self._ready()
+        ws.halt(self.repo, "FEAT-001", "boom")
+        with ws.state_lock(self.repo):
+            res = self._cli("--resume")
+        self._no_traceback(res)
+        self.assertEqual(res.returncode, 4)
+        self.assertIn("busy", res.stderr)
+        self.assertIn("FEAT-001", ws.load(self.repo)["halted"])
+
+    def test_usage_errors_and_resume_with_other_modes_exit_64(self) -> None:
+        self._ready()
+        ws.halt(self.repo, "FEAT-001", "boom")
+        for args in (["--resume", "--once"], ["--resume", "--dry-run"], ["--resume", "--status"], ["--bogus"]):
+            with self.subTest(args=args):
+                res = self._cli(*args)
+                self._no_traceback(res)
+                self.assertEqual(res.returncode, 64, res.stderr)
+                self.assertIn("usage:", res.stderr)
+        self.assertIn("FEAT-001", ws.load(self.repo)["halted"])  # nothing ran
+        self.assertEqual(self._cli("--help").returncode, 0)
+
+    def test_dry_run_broken_stdout_stops_cleanly_without_failure(self) -> None:
+        self._ready()
+
+        class Broken(io.TextIOBase):
+            def write(self, s: str) -> int:
+                raise BrokenPipeError(32, "Broken pipe")
+
+        cfg = wi.load_watch_config(self.repo)
+        with wf.FakeConsole() as con, con.patch_env(), mock.patch.dict(os.environ, self._env()), \
+                contextlib.redirect_stdout(Broken()), contextlib.redirect_stderr(io.StringIO()):
+            con.queue("a1", "build it")
+            rc = wi.cmd_watch(self.repo, cfg, once=False, dry_run=True)  # a loop: must stop, not retry
+        self.assertEqual(rc, 0)
+        st = ws.load(self.repo)
+        self.assertEqual((st["consecutive_failures"], st["last_error"]), (0, ""))
+        self.assertIsNone(ws.paused(self.repo))
+        self.assertEqual(self._claude_calls(), [])
+
+    def test_dry_run_lists_every_answerable_feature(self) -> None:
+        self._ready()
+        for n, iid in ((1, "a1"), (2, "b2")):
+            fs.save_feature(self.repo, {"id": f"FEAT-00{n}", "request": "x", "created": "x", "status": "waiting-ceo",
+                                        "stage": "intake", "results": {}, "claims": {}, "questions": ["q?"],
+                                        "answers": [], "tasks": {}, "note": "", "inbox_id": iid,
+                                        "posted": "needs_info"})
+        with wf.FakeConsole() as con:
+            con.queue("a1", "one", status="needs_info")
+            con.queue("b2", "two", status="needs_info")
+            con.reply("a1", "yes")
+            con.reply("b2", "no")
+            res = self._cli("--dry-run", "--once", con=con)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("would answer FEAT-001", res.stdout)
+        self.assertIn("would answer FEAT-002", res.stdout)
+        self.assertEqual(con.statuses, [])
+
+    def test_status_shows_non_finite_cooldown_as_na(self) -> None:
+        self._ready()
+        ws.agentkit_dir(self.repo).mkdir(parents=True, exist_ok=True)
+        (ws.agentkit_dir(self.repo) / ws.STATE_NAME).write_text('{"cooldown_until": NaN}', encoding="utf-8")
+        res = self._cli("--status")
+        self._no_traceback(res)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("cooling down until n/a", res.stdout)
 
     # -- live
     def test_live_once_processes_one_item_end_to_end_through_main(self) -> None:

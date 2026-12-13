@@ -507,5 +507,166 @@ class WatchFakesTests(unittest.TestCase):
         self.assertTrue((repo / "sub/dir/file.txt").exists())
 
 
+class WatchDecisionTests(unittest.TestCase):
+    TODAY = "2026-12-13"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name).resolve()
+        self.cfg = wi.WatchConfig(enabled=True)
+
+    def _repo(self) -> Path:
+        repo = self.tmp / "repo"
+        repo.mkdir()
+        for args in (["init", "-q"], ["config", "user.name", "T"], ["config", "user.email", "t@example.com"],
+                     ["commit", "-q", "--allow-empty", "-m", "init"]):
+            subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+        return repo
+
+    def _set_status(self, repo: Path, fid: str, status: str) -> None:
+        st = fs.load_feature(repo, fid)
+        st["status"] = status
+        fs.save_feature(repo, st)
+
+    def _settings(self, repo: Path, body: object) -> None:
+        (repo / ".claude").mkdir(exist_ok=True)
+        (repo / ".claude" / "settings.json").write_text(json.dumps(body), encoding="utf-8")
+
+    def _exe(self, name: str = "claude") -> str:
+        p = self.tmp / name
+        p.write_text("#!/bin/sh\n")
+        p.chmod(0o755)
+        return str(p)
+
+    def test_self_check_flags_missing_guard_hook(self) -> None:
+        repo = self._repo()
+        problems = wi.self_check(repo, "/nonexistent/claude-bin")
+        self.assertEqual(len(problems), 3)
+        self.assertTrue(any("guard-check" in p for p in problems))
+        self.assertTrue(any("claude" in p for p in problems))
+        self.assertTrue(any("scripts/agents/feature" in p for p in problems))
+        self._settings(repo, {"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "echo hi"}]}]}})
+        self.assertTrue(any("guard-check" in p for p in wi.self_check(repo, self._exe())))
+        (repo / ".claude" / "settings.json").write_text("{not json", encoding="utf-8")
+        self.assertTrue(any("guard-check" in p for p in wi.self_check(repo, self._exe())))
+
+    def test_self_check_passes_with_hook_binary_and_feature_script(self) -> None:
+        repo = self._repo()
+        self._settings(repo, {"hooks": {"PreToolUse": [
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 scripts/guard-check.py"}]}]}})
+        (repo / "scripts" / "agents").mkdir(parents=True)
+        (repo / "scripts" / "agents" / "feature").write_text("#!/bin/sh\n")
+        self.assertEqual(wi.self_check(repo, self._exe()), [])
+
+    def test_paused_beats_everything(self) -> None:
+        repo = self._repo()
+        fs.create_feature(repo, "x", "i1")
+        ws.save(repo, {**ws.load(repo), "date": self.TODAY, "spend_usd": 999.0, "cooldown_until": 10**12})
+        (repo / ".agentkit").mkdir(exist_ok=True)
+        (repo / ".agentkit" / "PAUSE").write_text("stop now\n")
+        a = wi.next_action(repo, self.cfg, 1.0, self.TODAY)
+        self.assertEqual((a.kind, a.reason), ("paused", "stop now"))
+
+    def test_paused_when_pause_is_a_directory(self) -> None:
+        repo = self._repo()
+        (repo / ".agentkit" / "PAUSE").mkdir(parents=True)
+        self.assertEqual(wi.next_action(repo, self.cfg, 1.0, self.TODAY).kind, "paused")
+
+    def test_corrupt_state_pauses_not_crashes(self) -> None:
+        repo = self._repo()
+        (repo / ".agentkit").mkdir()
+        (repo / ".agentkit" / "watch-state.json").write_text("{garbage")
+        a = wi.next_action(repo, self.cfg, 1.0, self.TODAY)
+        self.assertEqual(a.kind, "paused")
+        self.assertIn("watch-state.json is corrupt", a.reason)
+        self.assertEqual((repo / ".agentkit" / "watch-state.json").read_text(), "{garbage")
+
+    def test_budget_stop_at_cap(self) -> None:
+        repo = self._repo()
+        ws.add_spend(repo, 9.99, self.TODAY)
+        with wf.FakeConsole() as con, con.patch_env():
+            self.assertEqual(wi.next_action(repo, self.cfg, 1.0, self.TODAY).kind, "idle")
+        ws.add_spend(repo, 0.01, self.TODAY)
+        self.assertEqual(wi.next_action(repo, self.cfg, 1.0, self.TODAY).kind, "budget")
+
+    def test_midnight_rollover_resets_spend(self) -> None:
+        repo = self._repo()
+        ws.add_spend(repo, 50.0, "2026-12-12")
+        self.assertEqual(wi.next_action(repo, self.cfg, 1.0, "2026-12-12").kind, "budget")
+        with wf.FakeConsole() as con, con.patch_env():
+            self.assertEqual(wi.next_action(repo, self.cfg, 1.0, "2026-12-13").kind, "idle")
+
+    def test_cooldown_blocks_start(self) -> None:
+        repo = self._repo()
+        ws.record_failure(repo, "boom", 100.0, 60, 5)
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "do it")
+            self.assertEqual(wi.next_action(repo, self.cfg, 120.0, self.TODAY).kind, "cooldown")
+            self.assertEqual(wi.next_action(repo, self.cfg, 160.0, self.TODAY).kind, "start")
+
+    def test_nan_cooldown_fails_closed(self) -> None:
+        repo = self._repo()
+        (repo / ".agentkit").mkdir()
+        (repo / ".agentkit" / "watch-state.json").write_text('{"cooldown_until": NaN}')
+        self.assertEqual(wi.next_action(repo, self.cfg, 1.0, self.TODAY).kind, "cooldown")
+
+    def test_reply_returns_answer_action(self) -> None:
+        repo = self._repo()
+        fid = fs.create_feature(repo, "x", "i1")
+        self._set_status(repo, fid, "waiting-ceo")
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("i1", "x", status="in_progress")
+            self.assertEqual(wi.next_action(repo, self.cfg, 1.0, self.TODAY).kind, "idle")
+            con.reply("i1", "use blue")
+            a = wi.next_action(repo, self.cfg, 1.0, self.TODAY)
+        self.assertEqual((a.kind, a.feature_id, a.reason), ("answer", fid, ""))
+
+    def test_requeued_item_with_local_feature_resumes_not_starts(self) -> None:
+        repo = self._repo()
+        fid = fs.create_feature(repo, "x", "i1")
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("i1", "x")
+            a = wi.next_action(repo, self.cfg, 1.0, self.TODAY)
+        self.assertEqual((a.kind, a.feature_id), ("resume", fid))
+
+    def test_resume_works_during_console_outage(self) -> None:
+        repo = self._repo()
+        fs.create_feature(repo, "x", "i1")
+        self.assertEqual(wi.next_action(repo, self.cfg, 1.0, self.TODAY).kind, "resume")
+
+    def test_oldest_queued_first(self) -> None:
+        repo = self._repo()
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("old", "1")
+            con.queue("mid", "2")
+            con.queue("new", "3")
+            a = wi.next_action(repo, self.cfg, 1.0, self.TODAY)
+        self.assertEqual((a.kind, a.inbox_id), ("start", "old"))
+
+    def test_invalid_inbox_id_item_is_skipped_and_reported_needs_info(self) -> None:
+        repo = self._repo()
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("bad id;rm", "evil")
+            a = wi.next_action(repo, self.cfg, 1.0, self.TODAY)
+        self.assertEqual((a.kind, a.inbox_id), ("invalid", "bad id;rm"))
+        self.assertTrue(a.reason)
+
+    def test_console_error_propagates(self) -> None:
+        repo = self._repo()
+        with wf.FakeConsole() as con, con.patch_env():
+            con.fail_next(1)
+            with self.assertRaises(Exception):
+                wi.next_action(repo, self.cfg, 1.0, self.TODAY)
+
+    def test_next_action_is_pure(self) -> None:
+        repo = self._repo()
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "x")
+            wi.next_action(repo, self.cfg, 1.0, self.TODAY)
+            self.assertEqual(con.statuses, [])
+        self.assertFalse((repo / ".agentkit" / "watch-state.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

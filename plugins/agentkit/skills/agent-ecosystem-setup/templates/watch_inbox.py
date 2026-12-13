@@ -7,11 +7,19 @@
 
 from __future__ import annotations
 
+import json
 import math
+import os
 import re
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+import console_inbox
+import feature_inbox
+import feature_state
+import watch_runner
+import watch_state
 from feature_config import ConfigError, parse_yaml_subset
 
 RISKS = ("Low", "Medium", "High")
@@ -88,3 +96,68 @@ def load_watch_config(root: Path) -> WatchConfig:
         daily_usd_soft_cap=_number("budget.daily_usd_soft_cap", b["daily_usd_soft_cap"]) if "daily_usd_soft_cap" in b else d.daily_usd_soft_cap,
         max_run_hours=_number("budget.max_run_hours_per_night", b["max_run_hours_per_night"]) if "max_run_hours_per_night" in b else d.max_run_hours,
     )
+
+
+def _has_guard_hook(root: Path) -> bool:
+    try:
+        data = json.loads((root / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        entries = data["hooks"]["PreToolUse"]
+        return any("guard-check" in str(h.get("command", "")) for e in entries for h in e.get("hooks", []))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def self_check(root: Path, claude_bin: str) -> list[str]:
+    """Startup problems that make unattended runs unsafe. Empty list = ok."""
+    root = Path(root)
+    problems = []
+    if not _has_guard_hook(root):
+        problems.append(".claude/settings.json must register a PreToolUse hook running guard-check")
+    if not (shutil.which(claude_bin) or (Path(claude_bin).is_file() and os.access(claude_bin, os.X_OK))):
+        problems.append(f"claude binary not found or not executable: {claude_bin}")
+    if not (root / "scripts" / "agents" / "feature").exists():
+        problems.append("scripts/agents/feature is missing")
+    return problems
+
+
+@dataclass(frozen=True)
+class Action:
+    kind: str  # idle | paused | budget | cooldown | answer | resume | start | invalid
+    inbox_id: str = ""
+    feature_id: str = ""
+    reason: str = ""
+
+
+def next_action(root: Path, cfg: WatchConfig, now: float, today: str) -> Action:
+    """Pure decision (no writes, no Console posts). First match wins; fails closed on unreadable state."""
+    root = Path(root)
+    try:
+        reason = watch_state.paused(root)
+    except Exception as exc:
+        return Action("paused", reason=f"cannot read PAUSE file: {exc}")
+    if reason is not None:
+        return Action("paused", reason=reason)
+    try:
+        state = watch_state.load(root)
+    except watch_state.StateCorrupt as exc:
+        return Action("paused", reason=f"watch-state.json is corrupt: {exc}")
+    spend = state["spend_usd"] if state["date"] == today else 0.0
+    if spend >= cfg.daily_usd_soft_cap:
+        return Action("budget", reason=f"spent ${spend:.2f} of ${cfg.daily_usd_soft_cap:.2f} today")
+    until = state["cooldown_until"]
+    if not (isinstance(until, (int, float)) and math.isfinite(until)) or until > now:
+        return Action("cooldown", reason=f"cooling down until {until}")
+    features = feature_state.all_features(feature_state.main_root(root))
+    for f in features:
+        if f.get("status") == "waiting-ceo" and feature_inbox.pull_reply(f):
+            return Action("answer", feature_id=str(f["id"]))
+    running = [f for f in features if f.get("status") == "running"]
+    if running:
+        return Action("resume", inbox_id=str(running[0].get("inbox_id", "")), feature_id=str(running[0]["id"]))
+    queued = sorted(console_inbox.list_inbox("queued"), key=lambda i: str(i.get("created_at") or ""))
+    if queued:
+        iid = str(queued[0].get("inbox_id") or "")
+        if not watch_runner.valid_inbox_id(iid):
+            return Action("invalid", inbox_id=iid, reason="inbox id has unsafe characters; not starting it")
+        return Action("start", inbox_id=iid)
+    return Action("idle")

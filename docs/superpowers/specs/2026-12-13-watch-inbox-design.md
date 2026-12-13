@@ -1,6 +1,6 @@
 # Watch-inbox: start `/feature` automatically from the Console inbox
 
-Status: **draft, needs owner approval** · Date: 2026-12-13 · Defaults below are my calls unless marked "owner".
+Status: **draft v2, needs owner approval** (v2: single-instance lock, pre-feature failures, guard-check under headless; owner decided: Low-risk only in v1, heartbeat/auto-requeue stays v1.1) · Date: 2026-12-13 · Defaults below are my calls unless marked "owner".
 
 ## Why
 Today a CEO requirement typed in the Console waits until someone opens an AI session and runs `feature new --from-inbox`. The owner wants the Console to feel like a control plane: submit or reply in the UI, and the repo's team picks it up. The cost of waiting must stay near zero, and the human keeps the final say.
@@ -31,17 +31,24 @@ Today a CEO requirement typed in the Console waits until someone opens an AI ses
 
 **Where it runs (my default):** on the developer machine or a dedicated box that has the repo, `~/.agentkit/credentials` and the Claude CLI. Foreground process; a launchd/systemd unit is documented, not shipped. A sleeping laptop simply pauses polling; nothing is lost because items stay queued in the Console.
 
+**Single instance:** at startup the watcher takes an exclusive `fcntl.flock` on `.agentkit/watch-inbox.lock` and exits with a clear message if it is already held, so two accidental watchers in one repo can never race or start duplicate runs. (POSIX only in v1; the lock is released by the OS if the process dies.)
+
 **Loop** (stdlib Python, vendored like `console_inbox.py`):
 1. Stop if `.agentkit/PAUSE` exists or `watch.enabled` is false. Respect `budget.daily_usd_soft_cap` and `max_run_hours_per_night`.
 2. Local first: a feature in `waiting-ceo` whose inbox item has a new CEO reply (`feature_inbox.pull_reply`) → run `feature answer`, then resume.
 3. Else, if no feature is running and the inbox has a queued item → start a run.
 4. Else sleep 30 s (+ jitter; exponential backoff to 5 min when the Console is unreachable).
 
-**Starting a run:** `claude -p` with a fixed prompt that contains only the **inbox id**, never the requirement text. The `/feature` flow fetches the text itself and already treats it as the CEO's request that the product manager may reject. Permissions come from an explicit `--allowedTools` allowlist (engine script, tests/lint, `git` inside `.worktrees/`). `--dangerously-skip-permissions` is never used. Hard timeout per run from `max_run_hours_per_night`.
+**Starting a run:** `claude -p` with a fixed prompt that contains only the **inbox id**, never the requirement text. The `/feature` flow fetches the text itself and already treats it as the CEO's request that the product manager may reject. Permissions come from an explicit `--allowedTools` allowlist kept as narrow as possible: `Bash(scripts/agents/feature:*)`, `Bash(scripts/agents/gate:*)`, the project's own test and lint commands, and `git` only inside `.worktrees/`. `--dangerously-skip-permissions` is never used. **Startup self-check:** before the first run the watcher refuses to start unless the repo's `.claude/settings.json` registers the `guard-check` PreToolUse hook, and acceptance test 7 proves the hook still fires under `claude -p` (a blocked command must stay blocked headless). Hard timeout per run from `max_run_hours_per_night`.
 
 **Risk ceiling:** `watch.max_risk` (default `Low`). The existing autonomy gate already holds Medium/High for the owner; the watcher adds nothing that bypasses it. Owner-only commands keep failing without a terminal, which is the intended guard.
 
-**Failure handling:** a run that exits non-zero or times out is reported as `needs_info` ("stopped: …") via the existing reporter; after `max_task_fails` consecutive failures (default 3) the watcher pauses itself and writes `.agentkit/PAUSE` with the reason. A cooldown of 5 min follows any failure.
+**Failure handling:** the watcher counts failures itself, independent of any local feature. A run that exits non-zero or times out:
+- *after* `feature new --from-inbox` created a feature: reported as `needs_info` ("stopped: …") by the existing reporter;
+- *before* a feature exists (crash while starting, claim not made): the item stays `queued`; the watcher records the failure in `.agentkit/watch-state.json` and backs off so the same item is not retried in a tight loop;
+- *after the claim but before a feature was written* (no local record for `feature_inbox.py` to report): the watcher posts `needs_info` to that inbox id itself (note: "watcher run failed before the feature started; requeue to retry").
+
+In every case the failure counter increments; after `max_task_fails` consecutive failures (default 3) the watcher pauses itself and writes `.agentkit/PAUSE` with the reason. A cooldown of 5 min follows any failure.
 
 **Config** (`ecosystem.yaml`, new optional block, default off):
 ```yaml
@@ -80,3 +87,6 @@ Exact allowlist strings per OS, the `--resume` mechanics after a reply, log form
 4. `touch .agentkit/PAUSE`: nothing starts; remove it: work resumes.
 5. Three forced failures in a row: the watcher pauses itself and the UI shows why.
 6. A Medium/High item stops at the owner gate.
+7. Under the watcher's `claude -p`, a command `guard-check` forbids (e.g. a push to `main`) is blocked, same as in an interactive session.
+8. Starting a second watcher in the same repo exits immediately with "already running".
+9. Killing `claude -p` before the feature exists still counts toward the 3-failure pause and never spins in a tight loop.

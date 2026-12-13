@@ -15,6 +15,8 @@ TEMPLATES = SKILL / "templates"
 sys.path.insert(0, str(TEMPLATES))
 
 import watch_state as ws  # noqa: E402
+import watch_inbox as wi  # noqa: E402
+from feature_config import ConfigError  # noqa: E402
 
 
 class WatchStateTests(unittest.TestCase):
@@ -143,6 +145,57 @@ class WatchLockTests(unittest.TestCase):
         with self.assertRaises(ws.AlreadyRunning):
             ws.acquire_lock(repo)
         self.assertTrue((repo / ".agentkit" / "watch-inbox.lock").exists())
+
+
+class WatchConfigTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def _write(self, text: str) -> None:
+        (self.root / "ecosystem.yaml").write_text(text, encoding="utf-8")
+
+    def _watch(self, body: str) -> wi.WatchConfig:
+        self._write("watch:\n" + "".join(f"  {line}\n" for line in body.splitlines()))
+        return wi.load_watch_config(self.root)
+
+    def test_defaults_when_no_watch_block(self) -> None:
+        expected = wi.WatchConfig(False, 30, "Low", 3, 20, (), 10.0, 3.0)
+        self.assertEqual(wi.load_watch_config(self.root), expected)
+        self._write("project: x\n")
+        self.assertEqual(wi.load_watch_config(self.root), expected)
+
+    def test_values_read_from_yaml(self) -> None:
+        self._write(
+            "watch:\n  enabled: true\n  poll_seconds: 60\n  max_risk: Medium\n"
+            "  max_consecutive_failures: 5\n  max_calls_per_feature: 7\n"
+            "  allowed_tools: [Read, Edit]\n"
+            "budget:\n  daily_usd_soft_cap: 25.5\n  max_run_hours_per_night: 2\n"
+        )
+        cfg = wi.load_watch_config(self.root)
+        self.assertEqual(cfg, wi.WatchConfig(True, 60, "Medium", 5, 7, ("Read", "Edit"), 25.5, 2.0))
+
+    def test_poll_seconds_below_five_rejected(self) -> None:
+        with self.assertRaises(ConfigError):
+            self._watch("poll_seconds: 4")
+        self.assertEqual(self._watch("poll_seconds: 5").poll_seconds, 5)
+
+    def test_bad_max_risk_rejected(self) -> None:
+        with self.assertRaises(ConfigError):
+            self._watch("max_risk: Extreme")
+
+    def test_string_enabled_and_bool_int_rejected(self) -> None:
+        for body in ("enabled: yes", "poll_seconds: true", "max_consecutive_failures: 0",
+                     "max_calls_per_feature: -1", "poll_seconds: 3.5", "allowed_tools: Read"):
+            with self.subTest(body=body), self.assertRaises(ConfigError):
+                self._watch(body)
+
+    def test_bad_budget_rejected(self) -> None:
+        for bad in ("-1", "nan", "inf", "abc"):
+            self._write(f"budget:\n  daily_usd_soft_cap: {bad}\n")
+            with self.subTest(bad=bad), self.assertRaises(ConfigError):
+                wi.load_watch_config(self.root)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -1058,6 +1059,390 @@ class WatchLoopTests(unittest.TestCase):
             rc = wi.run_forever(self.repo, self.cfg, once=True, sleep=self.sleeps.append)
         self.assertEqual(rc, 1)
         self.assertEqual(self.sleeps, [])
+
+
+class WatchDriveTests(unittest.TestCase):
+    """Task 8: continuation loop (drive_feature), the real on_action handler and failure handling."""
+
+    T0 = 1_800_000_000.0  # 2027-01-15 UTC
+    TOOLS = ("Bash(scripts/agents/feature:*)",)
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name).resolve()
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        for args in (["init", "-q"], ["config", "user.name", "T"], ["config", "user.email", "t@example.com"],
+                     ["commit", "-q", "--allow-empty", "-m", "init"]):
+            subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
+        self.cfg = wi.WatchConfig(enabled=True, allowed_tools=self.TOOLS)
+        self.clock = [self.T0]
+        self.calls: list[tuple[str, float, float]] = []
+
+    # -- helpers
+    def now(self) -> float:
+        return self.clock[0]
+
+    @property
+    def today(self) -> str:
+        return time.strftime("%Y-%m-%d", time.gmtime(self.clock[0]))
+
+    def _set_feature(self, spec: dict) -> None:
+        fid = spec["id"]
+        try:
+            st = fs.load_feature(self.repo, fid)
+        except fs.StateError:
+            st = {"id": fid, "request": "secret requirement text", "created": "x", "status": "running",
+                  "stage": "intake", "results": {}, "claims": {}, "questions": [], "answers": [], "tasks": {},
+                  "note": ""}
+        st.update(spec)
+        fs.save_feature(self.repo, st)
+
+    def _runner(self, steps: list[dict]):
+        """Python runner: each step may set_feature / touch / advance the clock, then returns its RunResult."""
+        steps = list(steps)
+
+        def run(prompt: str, budget: float, timeout_s: float) -> wr.RunResult:
+            self.calls.append((prompt, budget, timeout_s))
+            if not steps:
+                raise AssertionError("runner called more often than the scenario allows")
+            step = steps.pop(0)
+            if "set_feature" in step:
+                self._set_feature(step["set_feature"])
+            if "touch" in step:
+                p = self.repo / step["touch"]
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("stop from test\n")
+            self.clock[0] += step.get("elapsed", 60.0)
+            return step.get("result", wr.RunResult(ok=True, cost_usd=step.get("cost", 0.1)))
+
+        return run
+
+    def _fake_claude(self, steps: list[dict]) -> Path:
+        d = self.tmp / "fakebin"
+        d.mkdir(exist_ok=True)
+        wf.make_fake_claude(d, steps)
+        return d
+
+    def _claude_env(self, fake: Path):
+        return mock.patch.dict(os.environ, {"AGENTKIT_CLAUDE_BIN": str(fake / "claude")})
+
+    def _drive(self, runner, inbox_id: str = "a1", prompt: str | None = None, cfg=None) -> str:
+        return wi.drive_feature(self.repo, cfg or self.cfg, runner, prompt or wr.START_PROMPT(inbox_id),
+                                now=self.now, inbox_id=inbox_id)
+
+    def _once(self, handler) -> int:
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return wi.run_forever(self.repo, self.cfg, once=True, sleep=lambda s: None, now=self.now,
+                                  on_action=handler)
+
+    def _state(self) -> dict:
+        return ws.load(self.repo)
+
+    # -- continuation loop
+    def test_feature_needing_three_calls_finishes_via_loop(self) -> None:
+        fake = self._fake_claude([
+            {"cost": 0.5, "effects": [{"set_feature": {"id": "FEAT-001", "inbox_id": "a1", "status": "running"}}]},
+            {"cost": 0.5, "effects": [{"set_feature": {"id": "FEAT-001", "stage": "research"}}]},
+            {"cost": 0.5, "effects": [{"set_feature": {"id": "FEAT-001", "status": "done"}}]},
+        ])
+        with wf.FakeConsole() as con, con.patch_env(), self._claude_env(fake):
+            con.queue("a1", "build it")
+            runner = wi.claude_runner(self.repo, self.cfg)
+            self.assertEqual(self._drive(runner), "done")
+        argv = wf.fake_claude_calls(fake)
+        self.assertEqual(len(argv), 3)
+        self.assertEqual([a[1] for a in argv],
+                         [wr.START_PROMPT("a1"), wr.RESUME_PROMPT("FEAT-001"), wr.RESUME_PROMPT("FEAT-001")])
+        self.assertEqual([a[a.index("--max-budget-usd") + 1] for a in argv], ["10.0", "9.5", "9.0"])
+        self.assertEqual(wf.fake_claude_cwds(fake), [str(self.repo)] * 3)
+        self.assertEqual(self._state()["spend_usd"], 1.5)
+        self.assertEqual(self._state()["date"], self.today)
+
+    def test_stops_at_max_calls_per_feature(self) -> None:
+        cfg = wi.WatchConfig(enabled=True, allowed_tools=self.TOOLS, max_calls_per_feature=3)
+        steps = [{"set_feature": {"id": "FEAT-001", "inbox_id": "a1", "stage": f"s{n}"}} for n in range(5)]
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "build it", status="in_progress")
+            self.assertEqual(self._drive(self._runner(steps), cfg=cfg), "failed")
+        self.assertEqual(len(self.calls), 3)
+        st = self._state()
+        self.assertEqual(st["consecutive_failures"], 1)
+        self.assertIn("exceeded 3 calls", st["last_error"])
+        self.assertEqual(con.statuses[-1][:2], ("a1", "needs_info"))
+        self.assertTrue(con.statuses[-1][2].startswith("stopped: "))
+        self.assertIn("exceeded 3 calls", con.statuses[-1][2])
+        self.assertEqual(fs.load_feature(self.repo, "FEAT-001")["status"], "running")  # watcher never edits it
+
+    def test_no_progress_twice_counts_as_failure(self) -> None:
+        create = {"set_feature": {"id": "FEAT-001", "inbox_id": "a1"}}
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "build it", status="in_progress")
+            # one call without progress is tolerated
+            r = self._runner([create, {}, {"set_feature": {"id": "FEAT-001", "stage": "research"}},
+                              {"set_feature": {"id": "FEAT-001", "status": "done"}}])
+            self.assertEqual(self._drive(r), "done")
+            self.assertEqual(self._state()["consecutive_failures"], 0)
+            # two in a row is a failure
+            for f in (self.repo / ".agentkit" / "features").glob("FEAT-*.json"):
+                f.unlink()
+            self.calls.clear()
+            self.assertEqual(self._drive(self._runner([create, {}, {}, {}])), "failed")
+        self.assertEqual(len(self.calls), 3)
+        self.assertIn("no progress", self._state()["last_error"])
+        self.assertEqual(self._state()["consecutive_failures"], 1)
+
+    def test_waiting_ceo_stops_loop_then_reply_resumes(self) -> None:
+        shutil.copy(TEMPLATES / "ecosystem.yaml", self.repo / "ecosystem.yaml")
+        fake = self._fake_claude([
+            {"cost": 0.1, "effects": [{"set_feature": {"id": "FEAT-001", "inbox_id": "a1", "stage": "research",
+                                                       "status": "waiting-ceo", "note": "Which carrier?"}}]},
+            {"cost": 0.1, "effects": [{"set_feature": {"id": "FEAT-001", "status": "done"}}]},
+        ])
+        with wf.FakeConsole() as con, con.patch_env(), self._claude_env(fake):
+            con.queue("a1", "build it")
+            handler = wi.make_handler(self.repo, self.cfg, wi.claude_runner(self.repo, self.cfg), now=self.now)
+            self.assertEqual(self._once(handler), 0)  # start: one call, stops at waiting-ceo
+            self.assertEqual(len(wf.fake_claude_calls(fake)), 1)
+            self.assertEqual(con.statuses[-1], ("a1", "needs_info", "Which carrier?"))
+            self.assertEqual(self._once(handler), 0)  # no reply yet: idle, no call
+            self.assertEqual(len(wf.fake_claude_calls(fake)), 1)
+            con.reply("a1", "DHL only")
+            self.assertEqual(self._once(handler), 0)  # answer: applied in Python, no claude
+            self.assertEqual(len(wf.fake_claude_calls(fake)), 1)
+            st = fs.load_feature(self.repo, "FEAT-001")
+            self.assertEqual((st["status"], st["answers"]), ("running", ["DHL only"]))
+            self.assertEqual(self._once(handler), 0)  # resume
+        argv = wf.fake_claude_calls(fake)
+        self.assertEqual(len(argv), 2)
+        self.assertEqual(argv[1][1], wr.RESUME_PROMPT("FEAT-001"))
+        self.assertEqual(con.statuses[-1][:2], ("a1", "done"))
+        self.assertEqual(self._state()["consecutive_failures"], 0)
+
+    # -- failures
+    def test_crash_before_claim_leaves_item_queued_and_counts_failure(self) -> None:
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "build it")
+            r = self._runner([{"result": wr.RunResult(ok=False, error="claude exited 1")}])
+            self.assertEqual(self._drive(r), "failed")
+            self.assertEqual(con.items["a1"]["status"], "queued")
+            self.assertEqual(con.statuses, [])
+        st = self._state()
+        self.assertEqual(st["consecutive_failures"], 1)
+        self.assertEqual(st["cooldown_until"], self.clock[0] + 300)
+        self.assertIn("claude exited 1", st["last_error"])
+
+    def test_crash_after_claim_before_feature_posts_needs_info(self) -> None:
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "build it")
+            con.items["a1"]["status"] = "in_progress"  # claimed by `feature new --from-inbox`, then crashed
+            r = self._runner([{"result": wr.RunResult(ok=False, error="claude exited 1")}])
+            self.assertEqual(self._drive(r), "failed")
+        self.assertEqual(con.statuses,
+                         [("a1", "needs_info", "watcher run failed before the feature started; requeue to retry")])
+        self.assertEqual(self._state()["consecutive_failures"], 1)
+
+    def test_console_error_during_failure_classification_still_records_failure(self) -> None:
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "build it")
+            con.fail_next(100)
+            r = self._runner([{"result": wr.RunResult(ok=False, error="claude exited 1")}])
+            self.assertEqual(self._drive(r), "failed")
+        self.assertEqual(self._state()["consecutive_failures"], 1)
+
+    def test_ok_call_without_local_feature_is_a_failure_not_a_restart(self) -> None:
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "build it")
+            self.assertEqual(self._drive(self._runner([{}])), "failed")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self._state()["consecutive_failures"], 1)
+
+    def test_three_failures_write_pause_file_with_reason(self) -> None:
+        self._set_feature({"id": "FEAT-001", "inbox_id": "a1"})
+        bad = [{"result": wr.RunResult(ok=False, error=f"claude exited {n}")} for n in (1, 2, 3)]
+        runner = self._runner(bad)
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "build it", status="in_progress")
+            handler = wi.make_handler(self.repo, self.cfg, runner, now=self.now)
+            for _ in range(3):
+                self.assertEqual(self._once(handler), 0)
+                self.clock[0] += 301  # past the cooldown
+            self.assertEqual(self._once(handler), 0)  # paused: no 4th call
+        self.assertEqual(len(self.calls), 3)
+        self.assertIn("claude exited 3", (self.repo / ".agentkit" / "PAUSE").read_text(encoding="utf-8"))
+        self.assertEqual(self._state()["consecutive_failures"], 3)
+        notes = [s for s in con.statuses if s[1] == "needs_info"]
+        self.assertEqual(len(notes), 3)
+        self.assertTrue(all(n[2].startswith("stopped: ") for n in notes))
+
+    def test_missing_claude_binary_pauses_after_three(self) -> None:
+        with wf.FakeConsole() as con, con.patch_env(), \
+                mock.patch.dict(os.environ, {"AGENTKIT_CLAUDE_BIN": str(self.tmp / "no-such-claude")}):
+            con.queue("a1", "build it")
+            handler = wi.make_handler(self.repo, self.cfg, wi.claude_runner(self.repo, self.cfg), now=self.now)
+            for _ in range(4):
+                self.assertEqual(self._once(handler), 0)
+                self.clock[0] += 301
+            self.assertEqual(con.items["a1"]["status"], "queued")
+        st = self._state()
+        self.assertEqual(st["consecutive_failures"], 3)
+        self.assertIn("cannot start claude", st["last_error"])
+        self.assertIn("cannot start claude", (self.repo / ".agentkit" / "PAUSE").read_text(encoding="utf-8"))
+        self.assertEqual(st["spend_usd"], 0.0)  # no call was made: nothing charged
+
+    def test_failure_note_and_state_are_redacted(self) -> None:
+        self._set_feature({"id": "FEAT-001", "inbox_id": "a1"})
+        secret = "tok_abcdefgh1234.zyxwvu987654"
+        r = self._runner([{"result": wr.RunResult(ok=False, error=f"boom api_key=hunter2hunter2 {secret} " + "x" * 900)}])
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "build it", status="in_progress")
+            self.assertEqual(self._drive(r), "failed")
+        note = con.statuses[-1][2]
+        self.assertNotIn("hunter2hunter2", note)
+        self.assertNotIn(secret, note)
+        self.assertIn("[REDACTED]", note)
+        self.assertLessEqual(len(note), 500)
+        self.assertNotIn("secret requirement text", note)
+        last = self._state()["last_error"]
+        self.assertNotIn("hunter2hunter2", last)
+        self.assertNotIn(secret, last)
+        self.assertLessEqual(len(last), 300)
+
+    # -- budget, wall time, pause
+    def test_budget_cap_refuses_further_calls_and_sets_item_note(self) -> None:
+        cfg = wi.WatchConfig(enabled=True, allowed_tools=self.TOOLS, daily_usd_soft_cap=1.0)
+        ws.record_failure(self.repo, "earlier", self.T0 - 1000, 300, 3)
+        steps = [{"cost": 0.6, "set_feature": {"id": "FEAT-001", "inbox_id": "a1", "stage": "intake"}},
+                 {"cost": 0.5, "set_feature": {"id": "FEAT-001", "stage": "research"}},
+                 {"cost": 0.5, "set_feature": {"id": "FEAT-001", "status": "done"}}]
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "build it")
+            handler = wi.make_handler(self.repo, cfg, self._runner(steps), now=self.now)
+            handler(wi.Action("start", inbox_id="a1"))
+            again = wi.drive_feature(self.repo, cfg, self._runner([]), wr.RESUME_PROMPT("FEAT-001"),
+                                     now=self.now, inbox_id="a1")
+        self.assertEqual(again, "budget")
+        self.assertEqual([round(c[1], 6) for c in self.calls], [1.0, 0.4])
+        self.assertAlmostEqual(self._state()["spend_usd"], 1.1)
+        self.assertEqual(con.statuses[-1][:2], ("a1", "needs_info"))
+        self.assertIn("daily budget reached (spent $1.10 of $1.00)", con.statuses[-1][2])
+        self.assertIn("budget.daily_usd_soft_cap", con.statuses[-1][2])
+        self.assertEqual(self._state()["consecutive_failures"], 0)  # budget is not a failure; success resets
+        self.assertEqual(len(self.calls), 2)
+
+    def test_unknown_cost_charges_the_per_call_cap(self) -> None:
+        ws.add_spend(self.repo, 2.0, self.today)
+        steps = [{"set_feature": {"id": "FEAT-001", "inbox_id": "a1"},
+                  "result": wr.RunResult(ok=True, cost_known=False)}]
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "build it")
+            self.assertEqual(self._drive(self._runner(steps)), "budget")
+        self.assertEqual(self.calls[0][1], 8.0)
+        self.assertEqual(self._state()["spend_usd"], 10.0)
+
+    def test_failed_call_with_unknown_cost_still_charges_cap(self) -> None:
+        steps = [{"result": wr.RunResult(ok=False, timed_out=True, cost_known=False, error="timed out")}]
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "build it")
+            self.assertEqual(self._drive(self._runner(steps)), "failed")
+        self.assertEqual(self._state()["spend_usd"], 10.0)
+
+    def test_per_call_budget_is_cap_minus_spend_and_spend_accumulates(self) -> None:
+        ws.add_spend(self.repo, 1.0, self.today)
+        steps = [{"cost": 0.25, "set_feature": {"id": "FEAT-001", "inbox_id": "a1"}},
+                 {"cost": 1.25, "set_feature": {"id": "FEAT-001", "stage": "research"}},
+                 {"cost": 0.5, "set_feature": {"id": "FEAT-001", "status": "ended", "note": "not now"}}]
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "build it")
+            self.assertEqual(self._drive(self._runner(steps)), "ended")
+        self.assertEqual([c[1] for c in self.calls], [9.0, 8.75, 7.5])
+        self.assertEqual(self._state()["spend_usd"], 3.0)
+
+    def test_wall_time_caps_each_call_timeout_and_the_run(self) -> None:
+        cfg = wi.WatchConfig(enabled=True, allowed_tools=self.TOOLS, max_run_hours=1.0)
+        steps = [{"elapsed": 1000.0, "set_feature": {"id": "FEAT-001", "inbox_id": "a1"}},
+                 {"elapsed": 2700.0, "set_feature": {"id": "FEAT-001", "stage": "research"}}]
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "build it")
+            self.assertEqual(self._drive(self._runner(steps), cfg=cfg), "failed")
+        self.assertEqual([c[2] for c in self.calls], [3600.0, 2600.0])
+        self.assertIn("max_run_hours", self._state()["last_error"])
+
+    def test_pause_file_created_mid_run_stops_before_next_call(self) -> None:
+        steps = [{"set_feature": {"id": "FEAT-001", "inbox_id": "a1"}, "touch": ".agentkit/PAUSE"},
+                 {"set_feature": {"id": "FEAT-001", "status": "done"}}]
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "build it")
+            self.assertEqual(self._drive(self._runner(steps)), "paused")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self._state()["consecutive_failures"], 0)
+
+    def test_paused_before_first_call_makes_no_call(self) -> None:
+        (self.repo / ".agentkit").mkdir()
+        (self.repo / ".agentkit" / "PAUSE").write_text("stop\n")
+        self.assertEqual(self._drive(self._runner([])), "paused")
+        self.assertEqual(self.calls, [])
+
+    # -- handler actions
+    def test_invalid_action_posts_needs_info_and_records_no_failure(self) -> None:
+        r = self._runner([])
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("bad.id", "x")
+            wi.make_handler(self.repo, self.cfg, r, now=self.now)(wi.Action("invalid", inbox_id="bad.id"))
+        self.assertEqual(con.statuses, [("bad.id", "needs_info",
+                                         "inbox item id is not valid for the watcher; requeue after fixing")])
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self._state()["consecutive_failures"], 0)
+
+    def test_answer_action_applies_reply_without_claude(self) -> None:
+        shutil.copy(TEMPLATES / "ecosystem.yaml", self.repo / "ecosystem.yaml")
+        self._set_feature({"id": "FEAT-001", "inbox_id": "a1", "stage": "research", "status": "waiting-ceo",
+                           "note": "Which carrier?"})
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "build it")
+            con.reply("a1", "DHL only")
+            wi.make_handler(self.repo, self.cfg, self._runner([]), now=self.now)(
+                wi.Action("answer", feature_id="FEAT-001"))
+        st = fs.load_feature(self.repo, "FEAT-001")
+        self.assertEqual((st["status"], st["answers"], st["last_console_reply"]), ("running", ["DHL only"], "DHL only"))
+        self.assertEqual(self.calls, [])
+
+    def test_empty_allowed_tools_raises_before_any_call(self) -> None:
+        cfg = wi.WatchConfig(enabled=True)
+        fake = self._fake_claude([{"cost": 0.1}])
+        with self._claude_env(fake):
+            with self.assertRaisesRegex(ValueError, "watch.allowed_tools is empty"):
+                wi.claude_runner(self.repo, cfg)
+            with self.assertRaisesRegex(ValueError, "watch.allowed_tools is empty"):
+                wi.make_handler(self.repo, cfg, None, now=self.now)
+            with self.assertRaisesRegex(ValueError, "watch.allowed_tools is empty"):
+                wi.drive_feature(self.repo, cfg, self._runner([]), wr.START_PROMPT("a1"), now=self.now, inbox_id="a1")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(wf.fake_claude_calls(fake), [])
+
+    def test_end_to_end_run_forever_three_calls_no_unsafe_flags(self) -> None:
+        fake = self._fake_claude([
+            {"cost": 0.2, "effects": [{"set_feature": {"id": "FEAT-001", "inbox_id": "a1", "status": "running"}}]},
+            {"cost": 0.2, "effects": [{"set_feature": {"id": "FEAT-001", "stage": "design"}}]},
+            {"cost": 0.2, "effects": [{"set_feature": {"id": "FEAT-001", "status": "done"}}]},
+        ])
+        with wf.FakeConsole() as con, con.patch_env(), self._claude_env(fake):
+            con.queue("a1", "build it")
+            handler = wi.make_handler(self.repo, self.cfg, wi.claude_runner(self.repo, self.cfg), now=self.now)
+            self.assertEqual(self._once(handler), 0)
+        self.assertEqual([s[:2] for s in con.statuses], [("a1", "in_progress"), ("a1", "done")])
+        argv = wf.fake_claude_calls(fake)
+        self.assertEqual(len(argv), 3)
+        for a in argv:
+            self.assertNotIn("--dangerously-skip-permissions", a)
+            self.assertNotIn("--bare", a)
+            self.assertEqual(a[a.index("--allowedTools") + 1:], list(self.TOOLS))
+            self.assertNotIn("build it", " ".join(a))
+        self.assertAlmostEqual(self._state()["spend_usd"], 0.6)
+        self.assertEqual(self._state()["consecutive_failures"], 0)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,87 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any
+
+
+def _repo_id_from_cwd() -> str:
+    eco = Path.cwd() / "ecosystem.yaml"
+    if eco.exists():
+        try:
+            in_tel = False
+            in_proj = False
+            tel_id = ""
+            proj_name = ""
+            for raw in eco.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = raw.strip()
+                if not s or s.startswith("#"):
+                    continue
+                if not raw.startswith((" ", "\t")) and s.endswith(":"):
+                    sec = s[:-1].strip()
+                    in_tel = sec == "telemetry"
+                    in_proj = sec == "project"
+                    continue
+                if ":" in s:
+                    k, v = s.split(":", 1)
+                    k = k.strip()
+                    v = v.split("#", 1)[0].strip().strip("\"'")
+                    if in_tel and k == "repo_id" and v:
+                        tel_id = v
+                    elif in_proj and k == "name" and v:
+                        proj_name = v
+            if tel_id:
+                return tel_id
+            if proj_name:
+                return proj_name
+        except OSError:
+            pass
+    return Path.cwd().name
+
+
+DEFAULT_CONSOLE_URL = "https://agentkit.iitdeveloper.com"
+
+
+def _resolve_credentials() -> tuple[str, str]:
+    base = os.environ.get("AGENTKIT_CONSOLE_URL", "").strip().rstrip("/")
+    token = os.environ.get("AGENTKIT_INGEST_TOKEN", "").strip()
+    if base and token:
+        return base, token
+    if token and not base:
+        return "", token
+    creds_env = os.environ.get("AGENTKIT_CREDENTIALS_FILE", "").strip()
+    creds_path = Path(creds_env) if creds_env else (Path.home() / ".agentkit" / "credentials")
+    if creds_path.exists():
+        try:
+            data = json.loads(creds_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                if not base:
+                    base = str(data.get("console_url", "")).strip().rstrip("/")
+                if not token:
+                    tokens = data.get("tokens")
+                    if isinstance(tokens, dict):
+                        for key in (_repo_id_from_cwd(), Path.cwd().name):
+                            if not key:
+                                continue
+                            entry = tokens.get(key)
+                            if isinstance(entry, str) and entry.strip():
+                                token = entry.strip()
+                                break
+                            if isinstance(entry, dict):
+                                t = str(entry.get("token", "")).strip()
+                                if t:
+                                    token = t
+                                    break
+                if token and not base:
+                    base = DEFAULT_CONSOLE_URL
+        except (OSError, json.JSONDecodeError):
+            pass
+    return base, token
+
+
+def is_configured() -> bool:
+    base, token = _resolve_credentials()
+    return bool(base and token and _is_safe_url(base))
 
 
 def _is_safe_url(url: str) -> bool:
@@ -32,10 +112,9 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _request(method: str, path: str, body: dict[str, Any] | None = None, *, timeout_s: float = 5.0) -> dict[str, Any]:
-    base = os.environ.get("AGENTKIT_CONSOLE_URL", "").strip().rstrip("/")
-    token = os.environ.get("AGENTKIT_INGEST_TOKEN", "").strip()
+    base, token = _resolve_credentials()
     if not base or not token:
-        raise RuntimeError("AGENTKIT_CONSOLE_URL and AGENTKIT_INGEST_TOKEN must be set")
+        raise RuntimeError("AGENTKIT_CONSOLE_URL and AGENTKIT_INGEST_TOKEN must be set (or configured in ~/.agentkit/credentials)")
     if not _is_safe_url(base):
         raise RuntimeError("Refusing non-HTTPS AGENTKIT_CONSOLE_URL")
     data = json.dumps(body).encode("utf-8") if body is not None else None

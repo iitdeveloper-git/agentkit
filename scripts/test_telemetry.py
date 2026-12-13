@@ -347,12 +347,20 @@ class TelemetryTests(unittest.TestCase):
 
             os.environ.pop("AGENTKIT_CONSOLE_URL", None)
             os.environ.pop("AGENTKIT_INGEST_TOKEN", None)
-            to.flush_outbox(db_path, lock_file, retention_days=14)
-            with sqlite3.connect(db_path) as conn:
-                self.assertEqual({r[0] for r in conn.execute("SELECT event_id FROM events").fetchall()}, {"new-1"})
-                conn.execute("DELETE FROM events WHERE event_id='new-1'")
+            prev_creds = os.environ.get("AGENTKIT_CREDENTIALS_FILE")
+            os.environ["AGENTKIT_CREDENTIALS_FILE"] = str(td_p / "missing-credentials.json")
+            try:
+                to.flush_outbox(db_path, lock_file, retention_days=14)
+                with sqlite3.connect(db_path) as conn:
+                    self.assertEqual({r[0] for r in conn.execute("SELECT event_id FROM events").fetchall()}, {"new-1"})
+                    conn.execute("DELETE FROM events WHERE event_id='new-1'")
 
-            self.assertEqual(to.reconcile_jsonl(events_file, db_path, retention_days=14), 1)
+                self.assertEqual(to.reconcile_jsonl(events_file, db_path, retention_days=14), 1)
+            finally:
+                if prev_creds is None:
+                    os.environ.pop("AGENTKIT_CREDENTIALS_FILE", None)
+                else:
+                    os.environ["AGENTKIT_CREDENTIALS_FILE"] = prev_creds
             with sqlite3.connect(db_path) as conn:
                 self.assertEqual({r[0] for r in conn.execute("SELECT event_id FROM events").fetchall()}, {"new-1"})
 

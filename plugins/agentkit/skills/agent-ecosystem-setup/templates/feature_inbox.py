@@ -35,7 +35,7 @@ def desired(state: dict) -> tuple[str, str, str] | None:
 
 
 def configured() -> bool:
-    return bool(os.environ.get("AGENTKIT_CONSOLE_URL", "").strip() and os.environ.get("AGENTKIT_INGEST_TOKEN", "").strip())
+    return console_inbox.is_configured()
 
 
 def post_status(root: Path, state: dict) -> bool:

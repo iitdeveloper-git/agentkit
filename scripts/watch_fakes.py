@@ -178,7 +178,7 @@ here = Path(__file__).resolve().parent
 scenario_path = here / "scenario.json"
 # Concurrent invocations are not supported (no file lock on scenario.json / calls.jsonl).
 with open(here / "calls.jsonl", "a", encoding="utf-8") as fh:
-    fh.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd()}) + "\n")
+    fh.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "pid": os.getpid()}) + "\n")
 data = json.loads(scenario_path.read_text(encoding="utf-8"))
 steps = data["steps"]
 if not steps:
@@ -248,3 +248,7 @@ def fake_claude_calls(dir: Path) -> list[list[str]]:
 
 def fake_claude_cwds(dir: Path) -> list[str]:
     return [r["cwd"] for r in _records(dir)]
+
+
+def fake_claude_pids(dir: Path) -> list[int]:
+    return [int(r["pid"]) for r in _records(dir)]

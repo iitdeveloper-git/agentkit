@@ -158,6 +158,54 @@ class WatchStateTests(unittest.TestCase):
         with ws.state_lock(self.root, timeout=0.3):  # released after the with-block
             pass
 
+    # -- I2: in-flight reservation
+    def test_reserve_charges_cap_and_records_in_flight(self) -> None:
+        ws.add_spend(self.root, 1.0, "2026-12-13")
+        ws.reserve(self.root, 4.0, "2026-12-13", 123.0)
+        st = ws.load(self.root)
+        self.assertEqual(st["spend_usd"], 5.0)
+        self.assertEqual(st["in_flight"], {"reserved_usd": 4.0, "since": 123.0})
+
+    def test_reconcile_replaces_reservation_by_real_cost_and_clears_in_flight(self) -> None:
+        ws.add_spend(self.root, 1.0, "2026-12-13")
+        ws.reserve(self.root, 4.0, "2026-12-13", 123.0)
+        self.assertEqual(ws.reconcile_spend(self.root, 4.0, 0.5, "2026-12-13"), 1.5)
+        st = ws.load(self.root)
+        self.assertEqual((st["spend_usd"], st["in_flight"]), (1.5, None))
+        ws.reserve(self.root, 4.0, "2026-12-13", 124.0)  # unknown cost: the caller passes the cap
+        self.assertEqual(ws.reconcile_spend(self.root, 4.0, 4.0, "2026-12-13"), 5.5)
+
+    def test_reserve_on_new_day_resets_then_charges(self) -> None:
+        ws.add_spend(self.root, 9.0, "2026-12-12")
+        ws.reserve(self.root, 2.0, "2026-12-13", 1.0)
+        self.assertEqual(ws.load(self.root)["spend_usd"], 2.0)
+
+    def test_recover_in_flight_counts_one_failure_and_keeps_the_charge(self) -> None:
+        ws.reserve(self.root, 3.0, "2026-12-13", 100.0)
+        got = ws.recover_in_flight(self.root, 200.0, 300, 3)
+        self.assertEqual(got, {"reserved_usd": 3.0, "since": 100.0})
+        st = ws.load(self.root)
+        self.assertEqual((st["spend_usd"], st["in_flight"], st["consecutive_failures"], st["cooldown_until"]),
+                         (3.0, None, 1, 500.0))
+        self.assertIn("interrupted", st["last_error"])
+        self.assertIsNone(ws.recover_in_flight(self.root, 300.0, 300, 3))  # nothing in flight: no change
+        self.assertEqual(ws.load(self.root)["consecutive_failures"], 1)
+
+    def test_recover_in_flight_can_trip_pause(self) -> None:
+        ws.record_failure(self.root, "x", 1.0, 300, 2)
+        ws.reserve(self.root, 3.0, "2026-12-13", 100.0)
+        ws.recover_in_flight(self.root, 200.0, 300, 2)
+        self.assertIn("interrupted", ws.paused(self.root))
+
+    def test_garbled_in_flight_is_corrupt(self) -> None:
+        path = ws.agentkit_dir(self.root) / ws.STATE_NAME
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for raw in ('{"in_flight": 5}', '{"in_flight": {"reserved_usd": -1, "since": 1}}',
+                    '{"in_flight": {"reserved_usd": "x", "since": 1}}', '{"in_flight": {"since": 1}}'):
+            path.write_text(raw)
+            with self.subTest(raw=raw), self.assertRaises(ws.StateCorrupt):
+                ws.load(self.root)
+
     def test_add_spend_rejects_nan_and_negative(self) -> None:
         for bad in (float("nan"), float("inf"), -0.01):
             with self.assertRaises(ValueError):
@@ -1629,16 +1677,17 @@ class WatchDriveTests(unittest.TestCase):
 
     # -- Task 9 re-review I-A: a paid call whose cost cannot be recorded must never be followed by another call
     def _flaky_add_spend(self, fails: int, exc: Exception):
-        real, left, seen = ws.add_spend, [fails], []
+        """I2: the post-call write is now reconcile_spend (the reservation was charged before the call)."""
+        real, left, seen = ws.reconcile_spend, [fails], []
 
-        def add_spend(root, usd, today):
+        def reconcile_spend(root, reserved, usd, today):
             seen.append(usd)
             if left[0] != 0:
                 left[0] -= 1
                 raise exc
-            return real(root, usd, today)
+            return real(root, reserved, usd, today)
 
-        return add_spend, seen
+        return reconcile_spend, seen
 
     def _drive_sleepless(self, runner, sleeps: list) -> str:
         return wi.drive_feature(self.repo, self.cfg, runner, wr.START_PROMPT("a1"), now=self.now, inbox_id="a1",
@@ -1650,7 +1699,7 @@ class WatchDriveTests(unittest.TestCase):
                  {"set_feature": {"id": "FEAT-001", "status": "done"}, "cost": 0.25}]
         fake, seen = self._flaky_add_spend(1, ws.StateBusy("busy"))
         sleeps: list = []
-        with wf.FakeConsole() as con, con.patch_env(), mock.patch.object(ws, "add_spend", fake):
+        with wf.FakeConsole() as con, con.patch_env(), mock.patch.object(ws, "reconcile_spend", fake):
             con.queue("a1", "x", status="in_progress")
             self.assertEqual(self._drive_sleepless(self._runner(steps), sleeps), "done")
         self.assertEqual(len(self.calls), 2)
@@ -1665,7 +1714,7 @@ class WatchDriveTests(unittest.TestCase):
                  {"set_feature": {"id": "FEAT-001", "status": "done"}, "cost": 0.25}]
         fake, seen = self._flaky_add_spend(-1, OSError("disk full api_key=hunter2hunter2"))
         sleeps: list = []
-        with wf.FakeConsole() as con, con.patch_env(), mock.patch.object(ws, "add_spend", fake):
+        with wf.FakeConsole() as con, con.patch_env(), mock.patch.object(ws, "reconcile_spend", fake):
             con.queue("a1", "x", status="in_progress")
             status = self._drive_sleepless(self._runner(steps), sleeps)
             handler = wi.make_handler(self.repo, self.cfg, self._runner(steps[1:]), now=self.now)
@@ -1685,7 +1734,7 @@ class WatchDriveTests(unittest.TestCase):
         steps = [{"set_feature": {"id": "FEAT-001", "stage": "research"}, "cost": 0.25},
                  {"set_feature": {"id": "FEAT-001", "status": "done"}, "cost": 0.25}]
         fake, _ = self._flaky_add_spend(-1, OSError("disk full"))
-        with wf.FakeConsole() as con, con.patch_env(), mock.patch.object(ws, "add_spend", fake), \
+        with wf.FakeConsole() as con, con.patch_env(), mock.patch.object(ws, "reconcile_spend", fake), \
                 mock.patch.object(ws, "pause", side_effect=OSError("read-only fs")), \
                 mock.patch.object(ws, "record_failure", side_effect=AssertionError("must not count as a failure")):
             con.queue("a1", "x", status="in_progress")
@@ -1693,6 +1742,61 @@ class WatchDriveTests(unittest.TestCase):
             self.assertEqual(self._once(handler), 2)
         self.assertEqual(len(self.calls), 1)
         self.assertTrue(issubclass(wi.SpendUnrecordable, Exception))
+
+    # -- final review I2: reserve the per-call cap before launching, reconcile after
+    def test_reservation_is_charged_while_the_call_runs_and_reconciled_after(self) -> None:
+        self._set_feature(self._engine_state("FEAT-001", "a1"))
+        ws.add_spend(self.repo, 1.0, self.today)
+        seen = []
+        inner = self._runner([{"set_feature": {"id": "FEAT-001", "status": "done"}, "cost": 0.25}])
+
+        def runner(prompt, budget, timeout_s):
+            st = ws.load(self.repo)
+            seen.append((st["spend_usd"], st["in_flight"]))
+            return inner(prompt, budget, timeout_s)
+
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "x", status="in_progress")
+            self.assertEqual(self._drive(runner), "done")
+        self.assertEqual(seen, [(10.0, {"reserved_usd": 9.0, "since": self.T0})])
+        st = self._state()
+        self.assertEqual((st["spend_usd"], st["in_flight"]), (1.25, None))
+
+    def test_reservation_that_cannot_be_written_launches_nothing(self) -> None:
+        self._set_feature(self._engine_state("FEAT-001", "a1"))
+        sleeps: list = []
+        with wf.FakeConsole() as con, con.patch_env(), \
+                mock.patch.object(ws, "reserve", side_effect=OSError("disk full")):
+            con.queue("a1", "x", status="in_progress")
+            self.assertEqual(self._drive_sleepless(self._runner([]), sleeps), "paused")
+        self.assertEqual(self.calls, [])
+        self.assertIn("could not reserve", ws.paused(self.repo))
+        self.assertEqual(self._state()["consecutive_failures"], 0)
+
+    def test_reservation_and_pause_unwritable_stops_loop_with_2_and_no_launch(self) -> None:
+        self._set_feature(self._engine_state("FEAT-001", "a1"))
+        with wf.FakeConsole() as con, con.patch_env(), \
+                mock.patch.object(ws, "reserve", side_effect=OSError("disk full")), \
+                mock.patch.object(ws, "pause", side_effect=OSError("read-only fs")):
+            con.queue("a1", "x", status="in_progress")
+            handler = wi.make_handler(self.repo, self.cfg, self._runner([]), now=self.now, sleep=lambda s: None)
+            self.assertEqual(self._once(handler), 2)
+        self.assertEqual(self.calls, [])
+
+    def test_interrupted_call_leaves_reservation_charged_and_in_flight(self) -> None:
+        self._set_feature(self._engine_state("FEAT-001", "a1"))
+
+        def runner(prompt, budget, timeout_s):
+            self.calls.append((prompt, budget, timeout_s))
+            raise KeyboardInterrupt
+
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "x", status="in_progress")
+            with self.assertRaises(KeyboardInterrupt):
+                self._drive(runner)
+        st = self._state()
+        self.assertGreaterEqual(st["spend_usd"], 10.0)
+        self.assertEqual(st["in_flight"], {"reserved_usd": 10.0, "since": self.T0})
 
     # -- review round 1: owner gate (C1), halt on failure (I1), real signature (I2), M2, M3
     def _engine_state(self, fid: str, inbox_id: str, tasks: dict | None = None, **extra) -> dict:
@@ -2626,6 +2730,75 @@ class WatchCliTests(unittest.TestCase):
         st = ws.load(self.repo)
         self.assertAlmostEqual(st["spend_usd"], 0.5)
         self.assertEqual(st["consecutive_failures"], 0)
+
+    # -- final review I2: unclean exits
+    def test_restart_after_unclean_exit_counts_a_failure_and_cools_down(self) -> None:
+        self._ready(enabled=True)
+        fs.create_feature(self.repo, "x", "a1")  # resumable inbox feature
+        ws.reserve(self.repo, 2.0, self._today(), time.time() - 60)
+        with wf.FakeConsole() as con:
+            con.queue("a1", "build it", status="in_progress")
+            res = self._cli("--once", con=con)
+        self._no_traceback(res)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("interrupted", res.stdout + res.stderr)
+        self.assertEqual(self._claude_calls(), [])  # cooldown, not an immediate resume
+        st = ws.load(self.repo)
+        self.assertEqual((st["in_flight"], st["consecutive_failures"]), (None, 1))
+        self.assertGreater(st["cooldown_until"], time.time())
+        self.assertEqual(st["spend_usd"], 2.0)  # the reservation stays charged
+
+    def _signal_live_watcher(self, sig: int) -> tuple[int, str, list[int]]:
+        self._ready(enabled=True)
+        wf.make_fake_claude(self.fake, [{"cost": 0.1, "sleep": 60,
+                                         "effects": [{"set_feature": {"id": "FEAT-001", "inbox_id": "a1"}}]}])
+        with wf.FakeConsole() as con:
+            con.queue("a1", "build it")
+            proc = subprocess.Popen([sys.executable, "-B", str(TEMPLATES / "watch_inbox.py"), "--once"],
+                                    cwd=self.repo, env=self._env(con), stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
+            try:
+                deadline = time.monotonic() + 30
+                while not wf.fake_claude_pids(self.fake) and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                pids = wf.fake_claude_pids(self.fake)
+                self.assertTrue(pids, "fake claude never started")
+                proc.send_signal(sig)
+                out, err = proc.communicate(timeout=30)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate()
+        return proc.returncode, out + err, pids
+
+    def _assert_dead(self, pid: int) -> None:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+        os.kill(pid, 9)
+        self.fail(f"claude child {pid} still running after the watcher exited")
+
+    def test_sigterm_kills_claude_keeps_reservation_and_exits_143(self) -> None:
+        import signal
+        rc, output, pids = self._signal_live_watcher(signal.SIGTERM)
+        self.assertEqual(rc, 143, output)
+        self.assertNotIn("Traceback", output)
+        self._assert_dead(pids[0])
+        st = ws.load(self.repo)
+        self.assertGreaterEqual(st["spend_usd"], 10.0)
+        self.assertEqual(st["in_flight"]["reserved_usd"], 10.0)
+
+    def test_sighup_kills_claude_and_exits_129(self) -> None:
+        import signal
+        rc, output, pids = self._signal_live_watcher(signal.SIGHUP)
+        self.assertEqual(rc, 129, output)
+        self.assertNotIn("Traceback", output)
+        self._assert_dead(pids[0])
+        self.assertGreaterEqual(ws.load(self.repo)["spend_usd"], 10.0)
 
     # -- feature status --json
     def test_feature_status_json_is_valid_json_list(self) -> None:

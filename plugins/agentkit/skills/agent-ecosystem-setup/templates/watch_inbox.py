@@ -8,7 +8,8 @@
 Usage: watch-inbox [--once] [--dry-run] | --status | --resume
 Exit codes: 0 ok (also Ctrl-C, and a closed stdout in dry-run), 1 an --once poll errored, 2 self-check failed,
 3 already running, 4 config/state error (bad ecosystem.yaml, not a git repo, corrupt or busy watch-state.json,
-or a failure that could not be recorded), 64 usage error.
+or a failure that could not be recorded), 64 usage error, 129/143 stopped by SIGHUP/SIGTERM during a live run
+(claude's process group is killed; its reserved cost stays charged and the next start counts it as a failure).
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -284,6 +286,14 @@ class _Stop(BaseException):
     """Private: lets tests end a non-once loop cleanly (raised from the injected sleep)."""
 
 
+class _Signalled(BaseException):
+    """SIGTERM/SIGHUP during a live run: the claude children are already killed; main exits 128 + signum."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signum = signum
+
+
 _ACT = ("start", "resume", "answer", "invalid")
 
 
@@ -430,7 +440,7 @@ def run_forever(root: Path, cfg: WatchConfig, *, once: bool = False, sleep=time.
                             print(f"watch-inbox: {reason}; retry {attempt}", file=sys.stderr, flush=True)
                             if watch_state.record_failure(root, reason, now(), 300, cfg.max_consecutive_failures):
                                 _safe_emit(emit_fn, root, "watch_paused", reason=reason)
-                        except (KeyboardInterrupt, SystemExit):
+                        except (KeyboardInterrupt, SystemExit, _Signalled):
                             raise
                         except BaseException as rec:  # unrecordable failure: fail closed, never relaunch unaccounted
                             try:
@@ -578,21 +588,22 @@ class SpendUnrecordable(Exception):
     """A paid call's cost could not be recorded and PAUSE could not be written either: run_forever returns 2."""
 
 
-def _charge(root: Path, cost: float, today: str, sleep: Callable[[float], None]) -> str | None:
-    """Record a paid call's cost: one try plus CHARGE_RETRIES retries. None when recorded.
+def _charge(root: Path, write: Callable[[], object], what: str, sleep: Callable[[float], None]) -> str | None:
+    """Run one spend write (the reservation before a call, or its reconciliation after): one try plus
+    CHARGE_RETRIES retries. None when written.
 
-    If it still fails, writes PAUSE and returns its reason (the caller stops driving: never another call on an
+    If it still fails, writes PAUSE and returns its reason (the caller stops driving: never a call on an
     under-counted budget). If PAUSE cannot be written either, raises SpendUnrecordable."""
     err: Exception | None = None
     for attempt in range(CHARGE_RETRIES + 1):
         try:
-            watch_state.add_spend(root, cost, today)
+            write()
             return None
         except Exception as exc:
             err = exc
             if attempt < CHARGE_RETRIES:
                 sleep(CHARGE_RETRY_S)
-    reason = _clean_note(f"could not record spend of ${cost:.2f}: {type(err).__name__}: {_safe_str(err)}", MAX_REASON)
+    reason = _clean_note(f"{what}: {type(err).__name__}: {_safe_str(err)}", MAX_REASON)
     try:
         watch_state.pause(root, reason)
     except Exception as exc:
@@ -787,11 +798,19 @@ def _drive(root: Path, cfg: WatchConfig, runner: Runner, first_prompt: str, *, n
         changed = _integrity_problem(main, cfg, baseline)
         if changed is not None:
             return _protected_stop(root, changed, emit_fn)
+        # I2: charge the per-call cap BEFORE launching (in_flight), so an interrupted watcher never leaves a paid
+        # call unaccounted; no launch when the reservation cannot be written.
+        unreserved = _charge(root, lambda: watch_state.reserve(root, budget, today, now()),
+                             f"could not reserve ${budget:.2f} before a call", sleep)
+        if unreserved is not None:
+            _safe_emit(emit_fn, root, "watch_paused", reason=unreserved)
+            return "paused"
         result = runner(prompt, budget, remaining)
         calls += 1
         # Ruling 5: an unknown cost is charged as the full per-call cap (conservative, not measured)
         cost = result.cost_usd if result.cost_known else budget
-        unrecorded = _charge(root, cost, today, sleep)
+        unrecorded = _charge(root, lambda: watch_state.reconcile_spend(root, budget, cost, today),
+                             f"could not record spend of ${cost:.2f}", sleep)
         tally["calls"], tally["cost"] = calls, tally["cost"] + cost
         if unrecorded is not None:  # spend not counted: PAUSE is written, never make another call
             _safe_emit(emit_fn, root, "watch_paused", reason=unrecorded)
@@ -1025,6 +1044,25 @@ def _no_emit(*_a, **_k) -> None:
     pass
 
 
+def _on_signal(signum: int, _frame) -> None:
+    """SIGTERM/SIGHUP (launchd/systemd stop, closed terminal): kill claude's process group, keep the reservation
+    charged (in_flight stays, so the next start counts the call as a failure) and stop."""
+    watch_runner.kill_active()
+    raise _Signalled(signum)
+
+
+def _install_signal_handlers() -> dict:
+    return {sig: signal.signal(sig, _on_signal) for sig in (signal.SIGTERM, signal.SIGHUP)}
+
+
+def _recover_in_flight(root: Path, cfg: WatchConfig) -> None:
+    """Live start, lock held: a call left in flight by an unclean exit is one failure (cooldown, maybe PAUSE)."""
+    old = watch_state.recover_in_flight(root, time.time(), COOLDOWN_S, cfg.max_consecutive_failures)
+    if old is not None:
+        print(f"watch-inbox: previous run was interrupted during a claude call (reservation of "
+              f"${old['reserved_usd']:.2f} stays charged); counted as a failure, cooling down", flush=True)
+
+
 def cmd_watch(root: Path, cfg: WatchConfig, once: bool, dry_run: bool) -> int:
     """Live only with watch.enabled and no --dry-run: self-check (2) -> lock (3) -> loop. Dry-run takes no lock."""
     if dry_run or not cfg.enabled:
@@ -1040,9 +1078,14 @@ def cmd_watch(root: Path, cfg: WatchConfig, once: bool, dry_run: bool) -> int:
             print(f"  - {p}", file=sys.stderr, flush=True)
         return EXIT_SELF_CHECK
     fd = watch_state.acquire_lock(root)  # AlreadyRunning -> 3, before any Console call
+    old_handlers: dict = {}
     try:
+        _recover_in_flight(root, cfg)
+        old_handlers = _install_signal_handlers()
         rc = run_forever(root, cfg, once=once, on_action=make_handler(root, cfg, claude_runner(root, cfg)))
     finally:
+        for sig, handler in old_handlers.items():
+            signal.signal(sig, handler)
         os.close(fd)
     if rc == 2:  # run_forever: a failure could not be recorded; state is the problem, not the self-check
         _err("stopped: a failure or a spend could not be recorded in .agentkit/watch-state.json")
@@ -1086,6 +1129,9 @@ def main(argv: list[str] | None = None) -> int:
         return rc
     except KeyboardInterrupt:
         return 0
+    except _Signalled as sig:
+        _err(f"stopped by signal {sig.signum}; claude was killed, its reserved cost stays charged")
+        return 128 + sig.signum
     except BrokenPipeError:  # stdout closed by the reader (e.g. `| head -1`): nothing ran unrecorded
         _silence_stdout()
         return 0

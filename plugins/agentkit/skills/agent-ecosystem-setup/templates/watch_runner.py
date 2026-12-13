@@ -121,12 +121,32 @@ def _kill_group(proc: subprocess.Popen) -> None:
         pass
 
 
+# Live claude children (each the leader of its own process group, start_new_session=True), so a SIGTERM/SIGHUP
+# handler in watch_inbox can kill them before the watcher exits.
+_ACTIVE: set = set()
+
+
+def kill_active() -> int:
+    """Kill the process group of every running claude child and reap it. Never raises. Returns how many."""
+    n = 0
+    for proc in list(_ACTIVE):
+        _kill_group(proc)
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        _ACTIVE.discard(proc)
+        n += 1
+    return n
+
+
 def run_claude(cmd: list[str], cwd: Path, timeout_s: float) -> RunResult:
     try:
         proc = subprocess.Popen(cmd, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, start_new_session=True)
     except (OSError, ValueError) as e:
-        return RunResult(ok=False, error=f"cannot start claude: {e}")
+        return RunResult(ok=False, error=_clean(f"cannot start claude: {e}"))
+    _ACTIVE.add(proc)
     try:
         out, err = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired:
@@ -138,7 +158,13 @@ def run_claude(cmd: list[str], cwd: Path, timeout_s: float) -> RunResult:
         return RunResult(ok=False, timed_out=True, cost_known=False, error=f"timed out after {timeout_s}s")
     except BaseException:
         _kill_group(proc)
+        try:
+            proc.wait(timeout=5)
+        except BaseException:
+            pass
         raise
+    finally:
+        _ACTIVE.discard(proc)
     _kill_group(proc)  # reap stragglers left in the group
     out = out.decode("utf-8", errors="replace")
     err = err.decode("utf-8", errors="replace")

@@ -94,7 +94,26 @@ def state_lock(root: Path, timeout: float = STATE_LOCK_TIMEOUT_S):
 
 def _default() -> dict:
     return {"date": "", "spend_usd": 0.0, "consecutive_failures": 0, "cooldown_until": 0.0, "last_error": "",
-            "halted": {}}
+            "halted": {}, "in_flight": None}
+
+
+def _finite_nonneg(v: object, name: str) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ValueError(f"{name} must be a number")
+    f = float(v)
+    if not math.isfinite(f) or f < 0:
+        raise ValueError(f"{name} must be finite and non-negative")
+    return f
+
+
+def _in_flight(v: object) -> dict | None:
+    """None, or {"reserved_usd": >=0, "since": >=0} for a claude call that was launched and not yet reconciled."""
+    if v is None:
+        return None
+    if not isinstance(v, dict) or "reserved_usd" not in v or "since" not in v:
+        raise ValueError("in_flight must be null or an object with reserved_usd and since")
+    return {"reserved_usd": _finite_nonneg(v["reserved_usd"], "in_flight.reserved_usd"),
+            "since": _finite_nonneg(v["since"], "in_flight.since")}
 
 
 def _halted(v: object) -> dict:
@@ -118,11 +137,14 @@ def load(root: Path) -> dict:
         if not math.isfinite(state["spend_usd"]) or state["spend_usd"] < 0:
             raise ValueError("spend_usd must be finite and non-negative")
         state["consecutive_failures"] = int(data.get("consecutive_failures", 0))
+        if state["consecutive_failures"] < 0:
+            raise ValueError("consecutive_failures must be >= 0")
         state["cooldown_until"] = float(data.get("cooldown_until", 0.0))
         state["last_error"] = str(data.get("last_error", ""))
         state["halted"] = _halted(data.get("halted", {}))
+        state["in_flight"] = _in_flight(data.get("in_flight"))
         return state
-    except (ValueError, TypeError, OSError, UnicodeDecodeError) as exc:
+    except (ValueError, TypeError, OSError, UnicodeDecodeError, OverflowError) as exc:
         raise StateCorrupt(f"{path}: {exc}") from exc
 
 
@@ -162,17 +184,67 @@ def add_spend(root: Path, usd: float, today: str) -> float:
     return state["spend_usd"]
 
 
-def record_failure(root: Path, reason: str, now: float, cooldown_s: int, limit: int) -> bool:
+def reserve(root: Path, usd: float, today: str, now: float) -> None:
+    """Before a claude call: charge the per-call cap to today's spend and record the call as in flight, in one
+    write. Raises on any failure; the caller must then not launch (fail closed)."""
+    usd = _finite_nonneg(usd, "usd")
     with state_lock(root):
         state = load(root)
-        state["consecutive_failures"] += 1
-        state["cooldown_until"] = float(now) + cooldown_s
-        state["last_error"] = reason
+        if state["date"] != today:
+            state["date"] = today
+            state["spend_usd"] = 0.0
+        state["spend_usd"] = float(state["spend_usd"]) + usd
+        state["in_flight"] = {"reserved_usd": usd, "since": float(now)}
         save(root, state)
-        if state["consecutive_failures"] >= limit:
-            _atomic_write(root, PAUSE_NAME, (reason.strip() or EMPTY_REASON) + "\n")
-            return True
+
+
+def reconcile_spend(root: Path, reserved: float, actual: float, today: str) -> float:
+    """After the call: replace the reservation by the real cost (the caller passes the cap when the cost is
+    unknown) and clear in_flight. Returns today's spend."""
+    reserved, actual = _finite_nonneg(reserved, "reserved"), _finite_nonneg(actual, "actual")
+    with state_lock(root):
+        state = load(root)
+        if state["date"] == today:
+            state["spend_usd"] = max(0.0, float(state["spend_usd"]) - reserved + actual)
+        else:  # the day rolled over since the reservation: never under-count, add only an overshoot
+            state["date"] = today
+            state["spend_usd"] = max(0.0, actual - reserved)
+        state["in_flight"] = None
+        save(root, state)
+    return state["spend_usd"]
+
+
+def _fail_locked(root: Path, state: dict, reason: str, now: float, cooldown_s: int, limit: int) -> bool:
+    """Caller holds the state lock and has loaded `state`."""
+    state["consecutive_failures"] += 1
+    state["cooldown_until"] = float(now) + cooldown_s
+    state["last_error"] = reason
+    save(root, state)
+    if state["consecutive_failures"] >= limit:
+        _atomic_write(root, PAUSE_NAME, (reason.strip() or EMPTY_REASON) + "\n")
+        return True
     return False
+
+
+def record_failure(root: Path, reason: str, now: float, cooldown_s: int, limit: int) -> bool:
+    with state_lock(root):
+        return _fail_locked(root, load(root), reason, now, cooldown_s, limit)
+
+
+def recover_in_flight(root: Path, now: float, cooldown_s: int, limit: int) -> dict | None:
+    """At live startup (single-instance lock held): a call left in flight by an unclean exit counts as one failure
+    (cooldown applies, may trip PAUSE); in_flight is cleared and its reservation stays charged. Returns the old
+    in_flight, or None when there was none."""
+    with state_lock(root):
+        state = load(root)
+        old = state["in_flight"]
+        if old is None:
+            return None
+        state["in_flight"] = None
+        reason = (f"previous run was interrupted during a claude call; its reservation of "
+                  f"${old['reserved_usd']:.2f} stays charged")
+        _fail_locked(root, state, reason, now, cooldown_s, limit)
+    return old
 
 
 def pause(root: Path, reason: str) -> None:

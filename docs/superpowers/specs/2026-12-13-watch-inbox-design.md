@@ -58,7 +58,7 @@ Verified, so the design relies on them:
 3. Status `running` → call again; `waiting-ceo` → stop and go back to polling for a reply; `done`, `ended` or `stopped` → stop.
 Caps: at most `watch.max_calls_per_feature` calls (default 20), and no more than `max_run_hours_per_night` wall time. A call that makes no progress (same feature state and no new commits or results) twice in a row counts as a failure.
 
-**Spend tracking and the budget.** Every call is run with `--output-format json --max-budget-usd <remaining>`, where `<remaining>` = `budget.daily_usd_soft_cap` minus today's total. The watcher adds each call's `total_cost_usd` to `.agentkit/watch-state.json` (keyed by UTC date) and refuses to start a call when the day's total reaches the cap. A call that hits its `--max-budget-usd` ends as a failure and the item goes to `needs_info`. The cap is a soft cap because spend is only known after each call; the per-call limit bounds the overshoot to one call.
+**Spend tracking and the budget.** Every call is run with `--output-format json --max-budget-usd <remaining>`, where `<remaining>` = `budget.daily_usd_soft_cap` minus today's total. The watcher adds each call's `total_cost_usd` to `.agentkit/watch-state.json` (keyed by UTC date) and refuses to start a call when the day's total reaches the cap. A call that hits its `--max-budget-usd` ends as a failure and the item goes to `needs_info`. The cap is a soft cap because spend is only known after each call; the per-call limit bounds the overshoot to one call. **Reservation (final review I2):** before launching, the watcher writes `in_flight: {reserved_usd, since}` and adds the per-call cap to today's spend under the state lock (if that write fails, nothing is launched and PAUSE is written); after the call it replaces the reservation by the real cost (or keeps the cap when the cost is unknown) and clears `in_flight`. A live start that finds `in_flight` left by an unclean exit counts it as one failure (cooldown) and keeps the charge.
 
 **Failure handling:** the watcher counts failures itself, independent of any local feature. A run that exits non-zero or times out:
 - *after* `feature new --from-inbox` created a feature: reported as `needs_info` ("stopped: …") by the existing reporter;
@@ -88,6 +88,7 @@ watch:
 | 3 | already running (single-instance lock held) |
 | 4 | config/state error: bad `ecosystem.yaml`, not a git repo, corrupt or busy `watch-state.json`, or a failure that could not be recorded |
 | 64 | usage error |
+| 129 / 143 | stopped by SIGHUP / SIGTERM during a live run: claude's process group is killed, its reservation stays charged, the next start counts it as one failure |
 
 **Rollout:** `--dry-run` first (prints "would start feature for item X", spends nothing, is the default for the first run), then enabled on one repo (sendrin) at Low risk, then widened.
 

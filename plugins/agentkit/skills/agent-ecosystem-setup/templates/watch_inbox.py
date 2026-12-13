@@ -153,6 +153,17 @@ def self_check(root: Path, claude_bin: str, allowed_tools: tuple) -> list[str]:
     return problems
 
 
+def _has_live_claims(state: dict) -> bool:
+    """True when any job claim of this feature is still live (feature_steps.claimed). Garbled claims: True (fail
+    closed: something may be working on it)."""
+    import feature_steps
+    try:
+        claims = state.get("claims") or {}
+        return any(feature_steps.claimed(state, job_id) for job_id in list(claims))
+    except Exception:
+        return True
+
+
 @dataclass(frozen=True)
 class Action:
     kind: str  # idle | paused | budget | cooldown | answer | resume | start | invalid
@@ -185,6 +196,15 @@ def next_action(root: Path, cfg: WatchConfig, now: float, today: str) -> Action:
         if f.get("status") == "waiting-ceo" and feature_inbox.pull_reply(f):
             return Action("answer", feature_id=str(f["id"]))
     running = [f for f in features if f.get("status") == "running"]
+    # C1: `feature next --resume` clears the claims of EVERY feature, so the watcher must never resume or start while
+    # an interactive run may exist: a running feature without inbox_id, or live job claims on any feature.
+    for f in running:
+        if not f.get("inbox_id"):
+            return Action("idle", reason=f"interactive feature {f['id']} is running")
+    for f in features:
+        if _has_live_claims(f):
+            return Action("idle", reason=f"{f.get('id')} has live job claims (a session may be working on it); "
+                                         "waiting until they are submitted or expire")
     owned = [f for f in running if f.get("inbox_id")]
     halted = state["halted"]
     for f in owned:
@@ -195,8 +215,6 @@ def next_action(root: Path, cfg: WatchConfig, now: float, today: str) -> Action:
         if fid in halted:
             return Action("idle", reason=f"{fid} halted by watch-inbox ({halted[fid]}); owner: run 'watch-inbox --resume'")
         return Action("idle", reason=f"{fid} waits for owner approval: run 'feature approve <task>'")
-    if running:
-        return Action("idle", reason=f"interactive feature {running[0]['id']} is running")
     by_inbox = {str(f["inbox_id"]): f for f in features if f.get("inbox_id")}
     items = [i for i in console_inbox.list_inbox("queued") if isinstance(i, dict)]
 

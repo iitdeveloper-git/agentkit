@@ -759,12 +759,61 @@ class WatchDecisionTests(unittest.TestCase):
         self.assertEqual(a.kind, "idle")
         self.assertIn(f"interactive feature {fid} is running", a.reason)
 
-    def test_resume_prefers_running_feature_with_inbox_id(self) -> None:
+    def test_interactive_running_feature_blocks_resume_of_inbox_feature(self) -> None:
+        # C1 (final review): changed on purpose. This test used to assert that the inbox feature is resumed while an
+        # interactive feature runs; `feature next --resume` clears the claims of EVERY feature, so that resume would
+        # take over the owner's interactive work. Now: idle, naming the interactive feature.
         repo = self._repo()
-        fs.create_feature(repo, "interactive")
-        fid2 = fs.create_feature(repo, "queued", "i2")
+        fid = fs.create_feature(repo, "interactive")
+        fs.create_feature(repo, "queued", "i2")
         a = wi.next_action(repo, self.cfg, 1.0, self.TODAY)
-        self.assertEqual((a.kind, a.feature_id), ("resume", fid2))
+        self.assertEqual(a.kind, "idle")
+        self.assertIn(f"interactive feature {fid} is running", a.reason)
+
+    def _claim(self, repo: Path, fid: str, job: str, expires: float) -> None:
+        """Engine-shaped claim, as feature_steps.make_job writes it."""
+        st = fs.load_feature(repo, fid)
+        st["claims"][f"{fid}:{job}"] = {"claim": "0123456789ab", "expires": expires}
+        fs.save_feature(repo, st)
+
+    def test_live_claims_on_any_feature_block_resume_and_start(self) -> None:
+        # C1 (b): an inbox feature the owner drives interactively (e.g. `feature new --from-inbox`) holds live claims.
+        repo = self._repo()
+        fid = fs.create_feature(repo, "mine", "i1")
+        self._claim(repo, fid, "intake.product-manager", time.time() + 3600)
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a2", "x")
+            a = wi.next_action(repo, self.cfg, 1.0, self.TODAY)
+        self.assertEqual(a.kind, "idle")
+        self.assertIn(fid, a.reason)
+        self.assertIn("claim", a.reason)
+
+    def test_live_claims_on_a_stopped_feature_also_block(self) -> None:
+        repo = self._repo()
+        fid = fs.create_feature(repo, "other", "i9")
+        self._set_status(repo, fid, "waiting-ceo")
+        self._claim(repo, fid, "T1:build", time.time() + 3600)
+        fs.create_feature(repo, "resumable", "i1")
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("i9", "x", status="in_progress")
+            a = wi.next_action(repo, self.cfg, 1.0, self.TODAY)
+        self.assertEqual(a.kind, "idle")
+        self.assertIn(fid, a.reason)
+
+    def test_expired_claims_do_not_block_resume(self) -> None:
+        repo = self._repo()
+        fid = fs.create_feature(repo, "x", "i1")
+        self._claim(repo, fid, "T1:build", time.time() - 10)
+        a = wi.next_action(repo, self.cfg, 1.0, self.TODAY)
+        self.assertEqual((a.kind, a.feature_id), ("resume", fid))
+
+    def test_garbled_claims_fail_closed(self) -> None:
+        repo = self._repo()
+        fid = fs.create_feature(repo, "x", "i1")
+        st = fs.load_feature(repo, fid)
+        st["claims"] = {"T1:build": "garbage"}
+        fs.save_feature(repo, st)
+        self.assertEqual(wi.next_action(repo, self.cfg, 1.0, self.TODAY).kind, "idle")
 
     def test_item_with_local_feature_of_any_status_is_never_restarted(self) -> None:
         for status in ("waiting-ceo", "stopped", "done", "ended"):

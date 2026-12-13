@@ -872,7 +872,8 @@ class WatchLoopTests(unittest.TestCase):
             rc, _, err = self._run(3, on_action=boom)
             self.assertEqual(rc, 0)
             self.assertIn("handler blew up", err)
-            self.assertGreaterEqual(self.sleeps[1], 60)
+            self.assertGreaterEqual(self.sleeps[0], 30)  # error backoff; then cooldown (fixed clock) polls normally
+            self.assertEqual(len(self.sleeps), 3)
 
             def interrupt(a: wi.Action) -> None:
                 raise KeyboardInterrupt
@@ -918,6 +919,105 @@ class WatchLoopTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(calls), 1)
         self.assertEqual(slept, [])
+
+    def _clock_run(self, iterations: int, on_action, step: float = 400.0, hook=None) -> tuple[int, str, str]:
+        import contextlib
+        import io
+        clock = [1_800_000_000.0]
+
+        def sleep(sec: float) -> None:
+            self.sleeps.append(sec)
+            clock[0] += step
+            if hook:
+                hook(len(self.sleeps))
+            if len(self.sleeps) >= iterations:
+                raise wi._Stop()
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = wi.run_forever(self.repo, self.cfg, sleep=sleep, now=lambda: clock[0], on_action=on_action)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_on_action_exceptions_trip_pause_after_limit(self) -> None:
+        seen: list[str] = []
+
+        def boom(a: wi.Action) -> None:
+            seen.append(a.kind)
+            raise ValueError("handler blew up")
+
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "do it")
+            rc, out, _ = self._clock_run(6, boom)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(seen), 3)  # limit 3, then paused: on_action no longer called
+        pause = (self.repo / ".agentkit" / "PAUSE").read_text(encoding="utf-8")
+        self.assertIn("on_action start raised ValueError: handler blew up", pause)
+        self.assertEqual(ws.load(self.repo)["consecutive_failures"], 3)
+        self.assertIn("watch-inbox: paused", out)
+
+    def test_next_action_errors_never_count_toward_pause(self) -> None:
+        with wf.FakeConsole() as con, con.patch_env():
+            con.fail_next(1000)
+            self._clock_run(10, lambda a: None)
+        self.assertFalse((self.repo / ".agentkit" / "PAUSE").exists())
+        self.assertEqual(ws.load(self.repo)["consecutive_failures"], 0)
+
+    def test_normal_on_action_return_does_not_reset_failure_counter(self) -> None:
+        ws.save(self.repo, {**ws.load(self.repo), "consecutive_failures": 2})
+        calls: list[wi.Action] = []
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "do it")
+            self._clock_run(1, calls.append)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(ws.load(self.repo)["consecutive_failures"], 2)
+
+    def test_record_failure_on_corrupt_state_stops_loop_with_2(self) -> None:
+        def corrupt_then_boom(a: wi.Action) -> None:
+            (self.repo / ".agentkit").mkdir(exist_ok=True)
+            (self.repo / ".agentkit" / "watch-state.json").write_text("{garbage")
+            raise ValueError("boom")
+
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "do it")
+            rc, _, err = self._clock_run(10, corrupt_then_boom)
+        self.assertEqual(rc, 2)
+        self.assertEqual(self.sleeps, [])
+        self.assertIn("corrupt", err)
+
+    def test_system_exit_from_on_action_propagates(self) -> None:
+        def die(a: wi.Action) -> None:
+            raise SystemExit(7)
+
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "do it")
+            with self.assertRaises(SystemExit):
+                self._clock_run(3, die)
+
+    def test_status_line_reprints_idle_paused_idle(self) -> None:
+        pause = self.repo / ".agentkit" / "PAUSE"
+
+        def hook(n: int) -> None:
+            if n == 2:
+                pause.parent.mkdir(exist_ok=True)
+                pause.write_text("stop\n")
+            elif n == 4:
+                pause.unlink()
+
+        with wf.FakeConsole() as con, con.patch_env():
+            rc, out, _ = self._clock_run(6, lambda a: None, step=1.0, hook=hook)
+        kinds = [ln.split()[1].rstrip(":") for ln in out.splitlines()]
+        self.assertEqual(kinds, ["idle", "paused", "idle"])
+
+    def test_claude_on_path_is_never_launched_by_idle_or_down_loop(self) -> None:
+        fake = self.tmp / "pathbin"
+        fake.mkdir()
+        wf.make_fake_claude(fake, [])
+        with mock.patch.dict(os.environ, {"PATH": f"{fake}{os.pathsep}{os.environ['PATH']}"}):
+            with wf.FakeConsole() as con, con.patch_env():
+                self._run(3)
+                con.fail_next(100)
+                self._run(6)
+        self.assertEqual(wf.fake_claude_calls(fake), [])
 
     def test_once_with_console_down_returns_nonzero_without_raising(self) -> None:
         with wf.FakeConsole() as con, con.patch_env():

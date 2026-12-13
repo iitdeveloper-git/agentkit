@@ -222,7 +222,11 @@ def _default_on_action(action: Action) -> None:
 
 def run_forever(root: Path, cfg: WatchConfig, *, once: bool = False, sleep=time.sleep, now=time.time,
                 on_action: Callable[[Action], None] = _default_on_action) -> int:
-    """Poll loop. Console/state errors back off and retry; never raises. Returns only for `once` or Ctrl-C."""
+    """Poll loop. Console/state errors back off and retry; never raises. Returns only for `once` or Ctrl-C.
+
+    on_action exceptions also call watch_state.record_failure (3 in a row trip PAUSE); a corrupt state file
+    stops the loop with 2. A normal on_action return does not touch the failure counter (the handler owns it).
+    `once=True` runs one iteration and returns 1 if it errored, else 0."""
     root = Path(root)
     attempt = 0
     last: tuple | None = None
@@ -237,21 +241,36 @@ def run_forever(root: Path, cfg: WatchConfig, *, once: bool = False, sleep=time.
                 t = now()
                 today = datetime.fromtimestamp(t, timezone.utc).date().isoformat()
                 action = next_action(root, cfg, t, today)
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except Exception as exc:  # Console/transport/StateError: back off only, never counts toward PAUSE
+                error = True
+                attempt += 1
+                print(f"watch-inbox: error ({type(exc).__name__}): {exc}; retry {attempt}", file=sys.stderr, flush=True)
+            else:
                 if action.kind in _ACT:
                     last = None
-                    on_action(action)
+                    try:
+                        on_action(action)
+                        attempt = 0  # NOTE: no record_success here; the handler owns success/failure accounting
+                    except (KeyboardInterrupt, SystemExit):
+                        raise
+                    except Exception as exc:
+                        error = True
+                        attempt += 1
+                        reason = f"on_action {action.kind} raised {type(exc).__name__}: {exc}"[:300]
+                        print(f"watch-inbox: {reason}; retry {attempt}", file=sys.stderr, flush=True)
+                        try:
+                            watch_state.record_failure(root, reason, now(), 300, cfg.max_consecutive_failures)
+                        except watch_state.StateCorrupt as sc:
+                            print(f"watch-inbox: cannot record failure, state is corrupt: {sc}", file=sys.stderr, flush=True)
+                            return 2
                 else:
+                    attempt = 0
                     key = (action.kind, action.reason)
                     if key != last:
                         last = key
                         print(f"watch-inbox: {action.kind}" + (f": {action.reason}" if action.reason else ""), flush=True)
-                attempt = 0
-            except (KeyboardInterrupt, SystemExit):
-                raise
-            except Exception as exc:  # transport, StateError, handler bugs: back off, never crash
-                error = True
-                attempt += 1
-                print(f"watch-inbox: error ({type(exc).__name__}): {exc}; retry {attempt}", file=sys.stderr, flush=True)
             if once:
                 return 1 if error else 0
             if error:

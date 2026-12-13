@@ -357,7 +357,7 @@ Open-source reusable GitHub Actions for CI, security scans, Docker builds, rollb
      - "Write"
      # - "Bash(pytest:*)"
    ```
-  , then set `watch.enabled: true`.
+   Then set `watch.enabled: true`.
 3. Start it: `scripts/agents/watch-inbox` (or `--once` for a single poll).
 
 **Control it**
@@ -386,9 +386,18 @@ Open-source reusable GitHub Actions for CI, security scans, Docker builds, rollb
 - Budget reached before a feature starts: the item stays `queued` and the UI shows no note (posting `needs_info` would take it off the queue). The reason is in `watch-inbox --status`.
 - One watcher per repo. Two machines on one inbox may misattribute an item's status.
 - The risk ceiling only stops merges: the product manager classifies risk inside the run, so a High request still costs a PM and architect call before it waits for you.
-- A watcher failure halts that feature until `watch-inbox --resume`.
+- A watcher failure halts that feature until `watch-inbox --resume`. A CEO reply to the `needs_info` the watcher posted after such a failure is ignored until then: the feature is halted and still `running` locally, not `waiting-ceo`.
+- The watcher never resumes or starts anything while a feature without an inbox id is `running` (an interactive run) or while any feature holds live job claims: `feature next --resume` takes over every feature's jobs. Claims expire after 2 hours, so after a crashed call the watcher may wait up to that long.
+- The budget is per UTC day and is re-read before every call, so a run that crosses 00:00 UTC can spend up to twice `budget.daily_usd_soft_cap` in one night.
+- `budget.max_run_hours_per_night` and `watch.max_calls_per_feature` apply per drive (one start or resume of one feature), not per night. A drive that hits either limit counts as a failure and halts the feature, so in practice they are per feature until you run `watch-inbox --resume`.
+- The Console inbox list is not paginated today (the server returns every item for the repo, newest first, and the client sends no page or limit). If the Console adds paging later, the watcher reads only the first page and could miss the oldest queued items.
+- The headless prompt (plain text, no `/feature` slash command) has not yet been run against a real item; run one small item with `--once` and watch it before leaving the watcher alone.
 
 **Run it as a service** (examples only; setup installs nothing). Replace `/path/to/project`.
+
+Both examples restart the watcher only after a crash (killed by an unexpected signal). They never restart it after an exit code, so the documented codes 2, 3, 4 and 64 (and 0, 1, 129, 143) stay stopped until you look. Restarting after exit 4 would be dangerous: a full disk makes spend unrecordable, and each restart could launch another call whose cost is never recorded. Both wait 60 seconds before a restart.
+
+Keep the Console token out of the unit file: a LaunchAgent plist is world-readable (0644) by default. Put the credentials in a `chmod 600` file (JSON `{"console_url": "...", "tokens": {"<repo>": "<token>"}}`, the same format as `~/.agentkit/credentials`, which is used when you set nothing) and point `AGENTKIT_CREDENTIALS_FILE` at it, or `chmod 600` the plist if you must put the token inline.
 
 launchd, `~/Library/LaunchAgents/com.agentkit.watch-inbox.plist`:
 ```
@@ -399,11 +408,11 @@ launchd, `~/Library/LaunchAgents/com.agentkit.watch-inbox.plist`:
   <key>ProgramArguments</key><array><string>/path/to/project/scripts/agents/watch-inbox</string></array>
   <key>WorkingDirectory</key><string>/path/to/project</string>
   <key>EnvironmentVariables</key><dict>
-    <key>AGENTKIT_CONSOLE_URL</key><string>https://console.example.com</string>
-    <key>AGENTKIT_INGEST_TOKEN</key><string>set-this-outside-git</string>
+    <key>AGENTKIT_CREDENTIALS_FILE</key><string>/Users/you/.agentkit/credentials</string>
   </dict>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>KeepAlive</key><dict><key>Crashed</key><true/></dict>
+  <key>ThrottleInterval</key><integer>60</integer>
 </dict></plist>
 ```
 
@@ -416,7 +425,8 @@ Description=AgentKit inbox watcher
 WorkingDirectory=/path/to/project
 EnvironmentFile=%h/.agentkit/env
 ExecStart=/path/to/project/scripts/agents/watch-inbox
-Restart=on-failure
+Restart=on-abnormal
+RestartSec=60
 RestartPreventExitStatus=2 3 4 64
 
 [Install]

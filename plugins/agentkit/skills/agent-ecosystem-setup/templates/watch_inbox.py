@@ -98,11 +98,27 @@ def load_watch_config(root: Path) -> WatchConfig:
     )
 
 
+def _covers_bash(matcher: object) -> bool:
+    if matcher is None or matcher in ("", "*"):
+        return True
+    if not isinstance(matcher, str):
+        return False
+    try:
+        return re.search(matcher, "Bash") is not None
+    except re.error:
+        return False
+
+
 def _has_guard_hook(root: Path) -> bool:
     try:
         data = json.loads((root / ".claude" / "settings.json").read_text(encoding="utf-8"))
-        entries = data["hooks"]["PreToolUse"]
-        return any("guard-check" in str(h.get("command", "")) for e in entries for h in e.get("hooks", []))
+        for entry in data["hooks"]["PreToolUse"]:
+            if not isinstance(entry, dict) or not _covers_bash(entry.get("matcher")):
+                continue
+            for h in entry.get("hooks", []):
+                if isinstance(h, dict) and isinstance(h.get("command"), str) and "guard-check" in h["command"]:
+                    return True
+        return False
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
 
@@ -115,7 +131,7 @@ def self_check(root: Path, claude_bin: str) -> list[str]:
         problems.append(".claude/settings.json must register a PreToolUse hook running guard-check")
     if not (shutil.which(claude_bin) or (Path(claude_bin).is_file() and os.access(claude_bin, os.X_OK))):
         problems.append(f"claude binary not found or not executable: {claude_bin}")
-    if not (root / "scripts" / "agents" / "feature").exists():
+    if not (root / "scripts" / "agents" / "feature").is_file():
         problems.append("scripts/agents/feature is missing")
     return problems
 
@@ -152,12 +168,27 @@ def next_action(root: Path, cfg: WatchConfig, now: float, today: str) -> Action:
         if f.get("status") == "waiting-ceo" and feature_inbox.pull_reply(f):
             return Action("answer", feature_id=str(f["id"]))
     running = [f for f in features if f.get("status") == "running"]
+    owned = [f for f in running if f.get("inbox_id")]
+    if owned:
+        return Action("resume", inbox_id=str(owned[0]["inbox_id"]), feature_id=str(owned[0]["id"]))
     if running:
-        return Action("resume", inbox_id=str(running[0].get("inbox_id", "")), feature_id=str(running[0]["id"]))
-    queued = sorted(console_inbox.list_inbox("queued"), key=lambda i: str(i.get("created_at") or ""))
-    if queued:
-        iid = str(queued[0].get("inbox_id") or "")
+        return Action("idle", reason=f"interactive feature {running[0]['id']} is running")
+    by_inbox = {str(f["inbox_id"]): f for f in features if f.get("inbox_id")}
+    items = [i for i in console_inbox.list_inbox("queued") if isinstance(i, dict)]
+
+    def key(i: dict) -> tuple:
+        c = i.get("created_at")
+        good = isinstance(c, str) and c != ""
+        return (0 if good else 1, c if good else "", str(i.get("inbox_id") or ""))
+
+    skipped = ""
+    for item in sorted(items, key=key):
+        iid = str(item.get("inbox_id") or "")
+        f = by_inbox.get(iid)
+        if f is not None:
+            skipped = skipped or f"item {iid} already has {f['id']} (status {f.get('status')}); owner: feature retry"
+            continue
         if not watch_runner.valid_inbox_id(iid):
             return Action("invalid", inbox_id=iid, reason="inbox id has unsafe characters; not starting it")
         return Action("start", inbox_id=iid)
-    return Action("idle")
+    return Action("idle", reason=skipped)

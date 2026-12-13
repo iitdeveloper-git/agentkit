@@ -11,6 +11,8 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
+import urllib.error
 from pathlib import Path
 
 SKILL = Path(__file__).resolve().parents[1] / "plugins" / "agentkit" / "skills" / "agent-ecosystem-setup"
@@ -656,8 +658,9 @@ class WatchDecisionTests(unittest.TestCase):
         repo = self._repo()
         with wf.FakeConsole() as con, con.patch_env():
             con.fail_next(1)
-            with self.assertRaises(Exception):
+            with self.assertRaises(urllib.error.HTTPError):
                 wi.next_action(repo, self.cfg, 1.0, self.TODAY)
+            self.assertEqual(con._fail_left, 0)
 
     def test_next_action_is_pure(self) -> None:
         repo = self._repo()
@@ -666,6 +669,94 @@ class WatchDecisionTests(unittest.TestCase):
             wi.next_action(repo, self.cfg, 1.0, self.TODAY)
             self.assertEqual(con.statuses, [])
         self.assertFalse((repo / ".agentkit" / "watch-state.json").exists())
+
+    def _hook_problems(self, hooks: object) -> list[str]:
+        repo = self._repo() if not (self.tmp / "repo").exists() else self.tmp / "repo"
+        self._settings(repo, {"hooks": hooks})
+        return [p for p in wi.self_check(repo, self._exe()) if "guard-check" in p]
+
+    def _pre(self, **entry: object) -> dict:
+        return {"PreToolUse": [{**entry, "hooks": [{"type": "command", "command": "guard-check"}]}]}
+
+    def test_hook_matcher_must_cover_bash(self) -> None:
+        self.assertTrue(self._hook_problems(self._pre(matcher="Read")))
+        for ok in ("Bash", "Edit|Bash", "*", ""):
+            self.assertEqual(self._hook_problems(self._pre(matcher=ok)), [], ok)
+        self.assertEqual(self._hook_problems(self._pre()), [])
+
+    def test_hook_invalid_matcher_regex_fails_closed(self) -> None:
+        self.assertTrue(self._hook_problems(self._pre(matcher="(")))
+
+    def test_hook_only_in_posttooluse_is_a_problem(self) -> None:
+        self.assertTrue(self._hook_problems({"PostToolUse": self._pre()["PreToolUse"]}))
+
+    def test_hook_wrong_types_do_not_raise(self) -> None:
+        for bad in ("x", ["x"], {"PreToolUse": "x"}, {"PreToolUse": [{"hooks": "x"}]}, {"PreToolUse": [{"hooks": ["x"]}]}, {"PreToolUse": [{"hooks": [{"command": 5}]}]}):
+            self.assertTrue(self._hook_problems(bad), bad)
+
+    def test_self_check_feature_script_must_be_file(self) -> None:
+        repo = self._repo()
+        (repo / "scripts" / "agents" / "feature").mkdir(parents=True)
+        self.assertTrue(any("scripts/agents/feature" in p for p in wi.self_check(repo, self._exe())))
+
+    def test_running_feature_without_inbox_id_is_never_resumed_or_started(self) -> None:
+        repo = self._repo()
+        fid = fs.create_feature(repo, "interactive")
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "x")
+            a = wi.next_action(repo, self.cfg, 1.0, self.TODAY)
+        self.assertEqual(a.kind, "idle")
+        self.assertIn(f"interactive feature {fid} is running", a.reason)
+
+    def test_resume_prefers_running_feature_with_inbox_id(self) -> None:
+        repo = self._repo()
+        fs.create_feature(repo, "interactive")
+        fid2 = fs.create_feature(repo, "queued", "i2")
+        a = wi.next_action(repo, self.cfg, 1.0, self.TODAY)
+        self.assertEqual((a.kind, a.feature_id), ("resume", fid2))
+
+    def test_item_with_local_feature_of_any_status_is_never_restarted(self) -> None:
+        for status in ("waiting-ceo", "stopped", "done", "ended"):
+            with self.subTest(status=status):
+                self.setUp()
+                repo = self._repo()
+                fid = fs.create_feature(repo, "x", "i1")
+                self._set_status(repo, fid, status)
+                with wf.FakeConsole() as con, con.patch_env():
+                    con.queue("i1", "x")
+                    a = wi.next_action(repo, self.cfg, 1.0, self.TODAY)
+                self.assertEqual(a.kind, "idle")
+                self.assertIn("i1", a.reason)
+                self.assertIn(fid, a.reason)
+                self.assertIn(status, a.reason)
+
+    def test_skipped_item_does_not_block_next_startable(self) -> None:
+        repo = self._repo()
+        fid = fs.create_feature(repo, "x", "old")
+        self._set_status(repo, fid, "stopped")
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("old", "1")
+            con.queue("fresh", "2")
+            a = wi.next_action(repo, self.cfg, 1.0, self.TODAY)
+        self.assertEqual((a.kind, a.inbox_id), ("start", "fresh"))
+
+    def test_oldest_tie_breaks_by_inbox_id(self) -> None:
+        repo = self._repo()
+        items = [{"inbox_id": i, "created_at": "2026-01-01T00:00:00Z"} for i in ("b", "a", "c")]
+        with mock.patch.object(wi.console_inbox, "list_inbox", return_value=items):
+            self.assertEqual(wi.next_action(repo, self.cfg, 1.0, self.TODAY).inbox_id, "a")
+
+    def test_garbled_created_at_sorts_last_and_non_dicts_skipped(self) -> None:
+        repo = self._repo()
+        items = ["junk", None, {"inbox_id": "aaa"}, {"inbox_id": "bbb", "created_at": 5},
+                 {"inbox_id": "ccc", "created_at": ""}, {"inbox_id": "zzz", "created_at": "2026-01-01T00:00:00Z"}]
+        with mock.patch.object(wi.console_inbox, "list_inbox", return_value=items):
+            self.assertEqual(wi.next_action(repo, self.cfg, 1.0, self.TODAY).inbox_id, "zzz")
+
+    def test_daily_cap_zero_means_budget(self) -> None:
+        repo = self._repo()
+        a = wi.next_action(repo, wi.WatchConfig(enabled=True, daily_usd_soft_cap=0.0), 1.0, self.TODAY)
+        self.assertEqual(a.kind, "budget")
 
 
 if __name__ == "__main__":

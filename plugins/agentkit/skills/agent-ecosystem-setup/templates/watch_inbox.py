@@ -14,6 +14,7 @@ or a failure that could not be recorded), 64 usage error.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -89,6 +90,10 @@ def _tools(v: object) -> tuple:
         return ()
     if not isinstance(v, list) or not all(isinstance(t, str) and t for t in v):
         raise ConfigError(f"watch.allowed_tools must be a list of strings, got {v!r}")
+    for t in v:
+        problem = watch_runner.tool_problem(t)
+        if problem:
+            raise ConfigError(f"watch.{problem}")
     return tuple(v)
 
 
@@ -124,6 +129,18 @@ def _covers_bash(matcher: object) -> bool:
         return False
 
 
+def _runs_guard_check(command: str) -> bool:
+    """A whitespace-separated token (quotes stripped) whose path ends with scripts/agents/guard-check.
+    `echo guard-check` or a comment mentioning it does not count."""
+    for token in command.split():
+        if token.startswith("#"):
+            return False
+        token = token.replace('"', "").replace("'", "")
+        if token == "scripts/agents/guard-check" or token.endswith("/scripts/agents/guard-check"):
+            return True
+    return False
+
+
 def _has_guard_hook(root: Path) -> bool:
     try:
         data = json.loads((root / ".claude" / "settings.json").read_text(encoding="utf-8"))
@@ -131,11 +148,37 @@ def _has_guard_hook(root: Path) -> bool:
             if not isinstance(entry, dict) or not _covers_bash(entry.get("matcher")):
                 continue
             for h in entry.get("hooks", []):
-                if isinstance(h, dict) and isinstance(h.get("command"), str) and "guard-check" in h["command"]:
+                if isinstance(h, dict) and isinstance(h.get("command"), str) and _runs_guard_check(h["command"]):
                     return True
         return False
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
+
+
+def _settings_files(root: Path) -> list[tuple[str, Path]]:
+    """Settings that can turn hooks off for a headless run in this repo (label, path)."""
+    return [(".claude/settings.json", root / ".claude" / "settings.json"),
+            (".claude/settings.local.json", root / ".claude" / "settings.local.json"),
+            ("~/.claude/settings.json", Path.home() / ".claude" / "settings.json")]
+
+
+def _hooks_disabled(root: Path) -> list[str]:
+    """Problems for settings files that set disableAllHooks: true (that turns guard-check off under claude -p).
+    An unreadable or non-object file fails closed."""
+    problems = []
+    for label, path in _settings_files(root):
+        try:
+            if not path.exists():
+                continue
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("not a JSON object")
+        except (OSError, ValueError) as exc:
+            problems.append(f"{label} cannot be read ({type(exc).__name__}); cannot confirm hooks are on")
+            continue
+        if data.get("disableAllHooks") is True:
+            problems.append(f"{label} sets disableAllHooks: true, which turns guard-check off: remove it")
+    return problems
 
 
 def self_check(root: Path, claude_bin: str, allowed_tools: tuple) -> list[str]:
@@ -146,6 +189,7 @@ def self_check(root: Path, claude_bin: str, allowed_tools: tuple) -> list[str]:
         problems.append("watch.allowed_tools is empty: set the allowlist in ecosystem.yaml")
     if not _has_guard_hook(root):
         problems.append(".claude/settings.json has no PreToolUse hook running scripts/agents/guard-check: run the agent-ecosystem-setup skill to wire it")
+    problems += _hooks_disabled(root)
     if not (shutil.which(claude_bin) or (Path(claude_bin).is_file() and os.access(claude_bin, os.X_OK))):
         problems.append(f"claude binary not found or not executable: {claude_bin}")
     if not (root / "scripts" / "agents" / "feature").is_file():
@@ -655,6 +699,49 @@ def _budget_stop(root: Path, inbox_id: str, feature_id: str, spent: float, cap: 
     return "budget"
 
 
+PROTECTED_FILES = (".claude/settings.json", ".claude/settings.local.json", "ecosystem.yaml")
+PROTECTED_REASON = "protected config changed during run"
+
+
+def _protected_digest(main: Path) -> dict:
+    """sha256 of each protected file in the main checkout (None when absent). Never raises."""
+    out: dict = {}
+    for rel in PROTECTED_FILES:
+        try:
+            out[rel] = hashlib.sha256((Path(main) / rel).read_bytes()).hexdigest()
+        except FileNotFoundError:
+            out[rel] = None
+        except OSError as exc:
+            out[rel] = f"unreadable ({type(exc).__name__})"
+    return out
+
+
+def _integrity_problem(main: Path, cfg: WatchConfig, baseline: dict) -> str | None:
+    """C2: before every claude call. A protected file that changed since the drive started, or a failing
+    self_check (hook removed, disableAllHooks, ...), means the next call could run with weaker guards."""
+    current = _protected_digest(main)
+    for rel in PROTECTED_FILES:
+        if current.get(rel) != baseline.get(rel):
+            return rel
+    problems = self_check(main, _claude_bin(), cfg.allowed_tools)
+    return f"self-check failed: {problems[0]}" if problems else None
+
+
+def _protected_stop(root: Path, what: str, emit_fn=None) -> str:
+    """Not an ordinary failure: write PAUSE (the owner must look) and stop. PAUSE unwritable -> SpendUnrecordable
+    (run_forever returns 2), so nothing is ever launched on top of changed protections."""
+    reason = _clean_note(f"{PROTECTED_REASON}: {what}", MAX_REASON)
+    try:
+        watch_state.pause(root, reason)
+    except Exception as exc:
+        print(f"watch-inbox: {reason}; PAUSE could not be written ({type(exc).__name__}); stopping",
+              file=sys.stderr, flush=True)
+        raise SpendUnrecordable(reason) from exc
+    print(f"watch-inbox: {reason}; paused, nothing launched", file=sys.stderr, flush=True)
+    _safe_emit(emit_fn, root, "watch_paused", reason=reason)
+    return "paused"
+
+
 def drive_feature(root: Path, cfg: WatchConfig, runner: Runner, first_prompt: str, *, now: Callable[[], float],
                   inbox_id: str = "", feature_id: str = "", emit_fn=None,
                   sleep: Callable[[float], None] = time.sleep) -> str:
@@ -685,6 +772,7 @@ def _drive(root: Path, cfg: WatchConfig, runner: Runner, first_prompt: str, *, n
     if waiting_for_owner(feature):
         return "waiting-owner"
     sig, stale, calls, prompt = progress_signature(main, feature), 0, 0, first_prompt
+    baseline = _protected_digest(main)
     while True:
         if _is_paused(root):
             return "paused"
@@ -696,6 +784,9 @@ def _drive(root: Path, cfg: WatchConfig, runner: Runner, first_prompt: str, *, n
         remaining = deadline - now()
         if remaining <= 0:
             return _fail(root, cfg, now, inbox_id, feature_id, f"exceeded max_run_hours ({cfg.max_run_hours} h)", emit_fn)
+        changed = _integrity_problem(main, cfg, baseline)
+        if changed is not None:
+            return _protected_stop(root, changed, emit_fn)
         result = runner(prompt, budget, remaining)
         calls += 1
         # Ruling 5: an unknown cost is charged as the full per-call cap (conservative, not measured)

@@ -114,7 +114,10 @@ budget:
 #     - "Read"
 #     - "Edit"
 #     - "Write"
-#     # add your test command from commands.test, e.g. - "Bash(pytest:*)"
+#     # add your test command from commands.test, e.g. - "Bash(pytest:*)" (no " -flags": entries that start with
+#     # "-" or contain " -" are rejected, since they could become CLI flags)
+#   # Always added by the watcher, not configurable: --disallowedTools Edit/Write on .agentkit/**, .claude/**,
+#   # ecosystem.yaml and scripts/agents/** (a prompt-injected call must not rewrite state, settings or guards).
 
 models:                        # tiers per role; concrete model ids are config (see token-management.md)
   tiers:

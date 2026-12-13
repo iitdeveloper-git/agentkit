@@ -49,12 +49,40 @@ def RESUME_PROMPT(feature_id: str) -> str:
     )
 
 
+# Fixed in code, never from user config: a prompt-injected call must not rewrite the watcher's own state, the
+# permission settings, the config or the enforcement scripts (paths are relative to the main checkout, the cwd).
+PROTECTED_DENY = (
+    "Edit(.agentkit/**)", "Write(.agentkit/**)",
+    "Edit(.claude/**)", "Write(.claude/**)",
+    "Edit(ecosystem.yaml)", "Write(ecosystem.yaml)",
+    "Edit(scripts/agents/**)", "Write(scripts/agents/**)",
+)
+
+_FLAG_LIKE = re.compile(r"(?:^|\s)-")
+
+
+def tool_problem(t: object) -> str | None:
+    """Why an allowlist entry is unsafe, or None. An entry starting with '-' (or with a whitespace-led '-' inside,
+    since the CLI splits entries on spaces) could become a real flag such as --dangerously-skip-permissions."""
+    if not isinstance(t, str) or not t.strip():
+        return f"allowed_tools entry must be a non-empty string, got {t!r}"
+    if _FLAG_LIKE.search(t):
+        return f"allowed_tools entry looks like a command-line flag: {t!r}"
+    return None
+
+
 def build_command(claude_bin: str, prompt: str, allowed_tools: list[str], budget_usd: float) -> list[str]:
     if isinstance(budget_usd, bool) or not isinstance(budget_usd, (int, float)) \
             or not math.isfinite(budget_usd) or budget_usd <= 0:
         raise ValueError("budget_usd must be finite and > 0")
+    for t in allowed_tools:
+        problem = tool_problem(t)
+        if problem:
+            raise ValueError(problem)
+    # The prompt goes before the variadic --allowedTools/--disallowedTools, which would otherwise swallow it.
     return [claude_bin, "-p", prompt, "--output-format", "json",
-            "--max-budget-usd", str(budget_usd), "--allowedTools", *allowed_tools]
+            "--max-budget-usd", str(budget_usd), "--allowedTools", *allowed_tools,
+            "--disallowedTools", *PROTECTED_DENY]
 
 
 @dataclass

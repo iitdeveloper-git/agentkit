@@ -32,6 +32,26 @@ import watch_runner as wr  # noqa: E402
 from feature_config import ConfigError  # noqa: E402
 
 
+GUARD_HOOK = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+    {"type": "command", "command": "scripts/agents/guard-check"}]}]}}
+
+
+def arm_repo(test: unittest.TestCase, repo: Path, tmp: Path) -> None:
+    """Make `repo` pass watch_inbox.self_check (the drive re-runs it before every call): guard-check hook,
+    scripts/agents/feature, an executable stub claude ($AGENTKIT_CLAUDE_BIN) and an isolated, empty HOME."""
+    (repo / ".claude").mkdir(exist_ok=True)
+    (repo / ".claude" / "settings.json").write_text(json.dumps(GUARD_HOOK), encoding="utf-8")
+    (repo / "scripts" / "agents").mkdir(parents=True, exist_ok=True)
+    (repo / "scripts" / "agents" / "feature").write_text("#!/bin/sh\n")
+    (tmp / "home").mkdir(exist_ok=True)
+    stub = tmp / "stub-claude"
+    stub.write_text("#!/bin/sh\nexit 99\n")
+    stub.chmod(0o755)
+    env = mock.patch.dict(os.environ, {"HOME": str(tmp / "home"), "AGENTKIT_CLAUDE_BIN": str(stub)})
+    env.start()
+    test.addCleanup(env.stop)
+
+
 class WatchStateTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -242,6 +262,14 @@ class WatchConfigTests(unittest.TestCase):
             with self.subTest(body=body), self.assertRaises(ConfigError):
                 self._watch(body)
 
+    def test_flag_like_allowed_tools_rejected_at_load(self) -> None:
+        # I1: never let a config entry become a CLI flag such as --dangerously-skip-permissions or --bare
+        for bad in ("--dangerously-skip-permissions", "--bare", "-p", '"Read --bare"', '"Read -x"'):
+            with self.subTest(bad=bad), self.assertRaises(ConfigError):
+                self._watch(f"allowed_tools:\n  - Read\n  - {bad}")
+        self.assertEqual(self._watch("allowed_tools:\n  - Read\n  - \"Bash(npm-run:*)\"").allowed_tools,
+                         ("Read", "Bash(npm-run:*)"))
+
     def test_bad_budget_rejected(self) -> None:
         for bad in ("-1", "nan", "inf", "abc"):
             self._write(f"budget:\n  daily_usd_soft_cap: {bad}\n")
@@ -313,6 +341,22 @@ class WatchRunnerTests(unittest.TestCase):
         for bad in (0, -1, float("nan"), float("inf")):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 wr.build_command("claude", "hello", ["Read"], bad)
+
+    PROTECTED = ["Edit(.agentkit/**)", "Write(.agentkit/**)", "Edit(.claude/**)", "Write(.claude/**)",
+                 "Edit(ecosystem.yaml)", "Write(ecosystem.yaml)", "Edit(scripts/agents/**)", "Write(scripts/agents/**)"]
+
+    def test_build_command_denies_edit_write_on_protected_paths(self) -> None:
+        # C2(1): fixed in code; the prompt stays before the variadic --allowedTools/--disallowedTools flags.
+        cmd = wr.build_command("claude", "hello", ["Read", "Edit"], 2.5)
+        self.assertEqual(cmd, ["claude", "-p", "hello", "--output-format", "json", "--max-budget-usd", "2.5",
+                               "--allowedTools", "Read", "Edit", "--disallowedTools", *self.PROTECTED])
+
+    def test_build_command_rejects_flag_like_allowlist_entries(self) -> None:
+        # I1: an entry starting with '-' (or a whitespace-led flag inside it) would become a real CLI flag.
+        for bad in ("--dangerously-skip-permissions", "--bare", "-p", "Read --bare", "Read\t-x", " --bare", ""):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                wr.build_command("claude", "hello", ["Read", bad], 1.0)
+        wr.build_command("claude", "hello", ["Bash(scripts/agents/feature:*)", "Bash(npm-run:*)"], 1.0)
 
     def test_hostile_inbox_ids_rejected(self) -> None:
         for bad in ("", "a b", "a;b", 'a"b', "a'b", "a" * 65, "abc\n", "$(x)", "a/b"):
@@ -559,6 +603,10 @@ class WatchDecisionTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name).resolve()
         self.cfg = wi.WatchConfig(enabled=True)
+        (self.tmp / "home").mkdir()
+        home = mock.patch.dict(os.environ, {"HOME": str(self.tmp / "home")})  # self_check reads ~/.claude
+        home.start()
+        self.addCleanup(home.stop)
 
     def _repo(self) -> Path:
         repo = self.tmp / "repo"
@@ -598,7 +646,7 @@ class WatchDecisionTests(unittest.TestCase):
     def test_self_check_passes_with_hook_binary_and_feature_script(self) -> None:
         repo = self._repo()
         self._settings(repo, {"hooks": {"PreToolUse": [
-            {"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 scripts/guard-check.py"}]}]}})
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": "scripts/agents/guard-check"}]}]}})
         (repo / "scripts" / "agents").mkdir(parents=True)
         (repo / "scripts" / "agents" / "feature").write_text("#!/bin/sh\n")
         self.assertEqual(wi.self_check(repo, self._exe(), self.TOOLS), [])
@@ -606,7 +654,7 @@ class WatchDecisionTests(unittest.TestCase):
     def test_self_check_flags_empty_allowed_tools(self) -> None:
         repo = self._repo()
         self._settings(repo, {"hooks": {"PreToolUse": [
-            {"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 scripts/guard-check.py"}]}]}})
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": "scripts/agents/guard-check"}]}]}})
         (repo / "scripts" / "agents").mkdir(parents=True)
         (repo / "scripts" / "agents" / "feature").write_text("#!/bin/sh\n")
         self.assertEqual(wi.self_check(repo, self._exe(), ()),
@@ -726,8 +774,48 @@ class WatchDecisionTests(unittest.TestCase):
         self._settings(repo, {"hooks": hooks})
         return [p for p in wi.self_check(repo, self._exe(), self.TOOLS) if "guard-check" in p]
 
-    def _pre(self, **entry: object) -> dict:
-        return {"PreToolUse": [{**entry, "hooks": [{"type": "command", "command": "guard-check"}]}]}
+    def _pre(self, command: str = "scripts/agents/guard-check", **entry: object) -> dict:
+        return {"PreToolUse": [{**entry, "hooks": [{"type": "command", "command": command}]}]}
+
+    def test_hook_command_must_run_scripts_agents_guard_check(self) -> None:
+        # C2(4): a token whose path ends with scripts/agents/guard-check, not a substring anywhere
+        for bad in ("echo guard-check", "guard-check", "echo scripts/agents/guard-check-not", "true # guard-check",
+                    "scripts/guard-check.py"):
+            with self.subTest(bad=bad):
+                self.assertTrue(self._hook_problems(self._pre(command=bad, matcher="Bash")), bad)
+        for ok in ("scripts/agents/guard-check", '"$CLAUDE_PROJECT_DIR"/scripts/agents/guard-check',
+                   '"$CLAUDE_PROJECT_DIR/scripts/agents/guard-check"', "bash ./scripts/agents/guard-check --hook"):
+            with self.subTest(ok=ok):
+                self.assertEqual(self._hook_problems(self._pre(command=ok, matcher="Bash")), [], ok)
+
+    def _ready_repo(self) -> Path:
+        repo = self._repo()
+        self._settings(repo, {"hooks": self._pre(matcher="Bash")})
+        (repo / "scripts" / "agents").mkdir(parents=True)
+        (repo / "scripts" / "agents" / "feature").write_text("#!/bin/sh\n")
+        return repo
+
+    def test_disable_all_hooks_in_any_settings_file_is_a_problem(self) -> None:
+        # C2(3)/I5: disableAllHooks turns guard-check off under claude -p
+        repo = self._ready_repo()
+        self.assertEqual(wi.self_check(repo, self._exe(), self.TOOLS), [])
+        user = self.tmp / "home" / ".claude" / "settings.json"
+        user.parent.mkdir(parents=True)
+        cases = {repo / ".claude" / "settings.local.json": {"disableAllHooks": True},
+                 repo / ".claude" / "settings.json": {"hooks": self._pre(matcher="Bash"), "disableAllHooks": True},
+                 user: {"disableAllHooks": True}}
+        for path, body in cases.items():
+            with self.subTest(path=str(path)):
+                before = path.read_text() if path.exists() else None
+                path.write_text(json.dumps(body))
+                problems = wi.self_check(repo, self._exe(), self.TOOLS)
+                self.assertTrue(any("disableAllHooks" in p for p in problems), problems)
+                if before is None:
+                    path.unlink()
+                else:
+                    path.write_text(before)
+        user.write_text(json.dumps({"disableAllHooks": False}))
+        self.assertEqual(wi.self_check(repo, self._exe(), self.TOOLS), [])
 
     def test_hook_matcher_must_cover_bash(self) -> None:
         self.assertTrue(self._hook_problems(self._pre(matcher="Read")))
@@ -1184,6 +1272,7 @@ class WatchDriveTests(unittest.TestCase):
         self.cfg = wi.WatchConfig(enabled=True, allowed_tools=self.TOOLS)
         self.clock = [self.T0]
         self.calls: list[tuple[str, float, float]] = []
+        arm_repo(self, self.repo, self.tmp)
 
     # -- helpers
     def now(self) -> float:
@@ -1327,6 +1416,47 @@ class WatchDriveTests(unittest.TestCase):
         self.assertEqual(con.statuses[-1][:2], ("a1", "done"))
         self.assertEqual(self._state()["consecutive_failures"], 0)
 
+    # -- C2(2): protected config integrity before every call
+    def _protected_change_stops(self, mutate, name: str) -> None:
+        create = {"set_feature": {"id": "FEAT-001", "inbox_id": "a1", "stage": "research"}}
+        runner = self._runner([create, {}])
+
+        def first_then_mutate(prompt, budget, timeout_s):
+            res = runner(prompt, budget, timeout_s)
+            mutate()
+            return res
+
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "build it", status="in_progress")
+            self.assertEqual(self._drive(first_then_mutate), "paused")
+        self.assertEqual(len(self.calls), 1, "a call was launched after protected config changed")
+        reason = (self.repo / ".agentkit" / "PAUSE").read_text()
+        self.assertIn(f"protected config changed during run: {name}", reason)
+        self.assertEqual(self._state()["consecutive_failures"], 0)  # not an ordinary failure
+
+    def test_settings_json_change_during_drive_pauses_before_next_call(self) -> None:
+        p = self.repo / ".claude" / "settings.json"
+        self._protected_change_stops(lambda: p.write_text(json.dumps({**GUARD_HOOK, "permissions": {
+            "allow": ["Bash(*)"]}})), ".claude/settings.json")
+
+    def test_settings_local_json_created_during_drive_pauses(self) -> None:
+        p = self.repo / ".claude" / "settings.local.json"
+        self._protected_change_stops(lambda: p.write_text("{}"), ".claude/settings.local.json")
+
+    def test_ecosystem_yaml_change_during_drive_pauses(self) -> None:
+        p = self.repo / "ecosystem.yaml"
+        self._protected_change_stops(lambda: p.write_text("watch:\n  max_calls_per_feature: 99\n"), "ecosystem.yaml")
+
+    def test_failing_self_check_before_a_call_pauses_without_launching(self) -> None:
+        (self.repo / ".claude" / "settings.local.json").write_text(json.dumps({"disableAllHooks": True}))
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "build it")
+            self.assertEqual(self._drive(self._runner([])), "paused")
+        self.assertEqual(self.calls, [])
+        reason = (self.repo / ".agentkit" / "PAUSE").read_text()
+        self.assertIn("protected config changed during run", reason)
+        self.assertIn("disableAllHooks", reason)
+
     # -- failures
     def test_crash_before_claim_leaves_item_queued_and_counts_failure(self) -> None:
         with wf.FakeConsole() as con, con.patch_env():
@@ -1396,10 +1526,12 @@ class WatchDriveTests(unittest.TestCase):
                 self.assertEqual(self._once(handler), 0)
                 self.clock[0] += 301
             self.assertEqual(con.items["a1"]["status"], "queued")
+        # C2(2) changed this on purpose: the self-check before every call finds the missing binary, so the drive
+        # pauses at once without launching (it used to count three launch failures before pausing).
         st = self._state()
-        self.assertEqual(st["consecutive_failures"], 3)
-        self.assertIn("cannot start claude", st["last_error"])
-        self.assertIn("cannot start claude", (self.repo / ".agentkit" / "PAUSE").read_text(encoding="utf-8"))
+        self.assertEqual(st["consecutive_failures"], 0)
+        pause = (self.repo / ".agentkit" / "PAUSE").read_text(encoding="utf-8")
+        self.assertIn("claude binary not found", pause)
         self.assertEqual(st["spend_usd"], 0.0)  # no call was made: nothing charged
 
     def test_failure_note_and_state_are_redacted(self) -> None:
@@ -1815,7 +1947,8 @@ class WatchDriveTests(unittest.TestCase):
         for a in argv:
             self.assertNotIn("--dangerously-skip-permissions", a)
             self.assertNotIn("--bare", a)
-            self.assertEqual(a[a.index("--allowedTools") + 1:], list(self.TOOLS))
+            self.assertEqual(a[a.index("--allowedTools") + 1:a.index("--disallowedTools")], list(self.TOOLS))
+            self.assertEqual(a[a.index("--disallowedTools") + 1:], list(wr.PROTECTED_DENY))
             self.assertNotIn("build it", " ".join(a))
         self.assertAlmostEqual(self._state()["spend_usd"], 0.6)
         self.assertEqual(self._state()["consecutive_failures"], 0)
@@ -1843,6 +1976,7 @@ class WatchTelemetryTests(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"AGENTKIT_DISABLE_BG": "1"})
         env.start()
         self.addCleanup(env.stop)
+        arm_repo(self, self.repo, self.tmp)
 
     def now(self) -> float:
         return self.clock[0]
@@ -2142,7 +2276,7 @@ class WatchCliTests(unittest.TestCase):
         if hook:
             (self.repo / ".claude").mkdir(exist_ok=True)
             (self.repo / ".claude" / "settings.json").write_text(json.dumps({"hooks": {"PreToolUse": [
-                {"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 scripts/guard-check.py"}]}]}}))
+                {"matcher": "Bash", "hooks": [{"type": "command", "command": "scripts/agents/guard-check"}]}]}}))
         (self.repo / "scripts" / "agents").mkdir(parents=True, exist_ok=True)
         (self.repo / "scripts" / "agents" / "feature").write_text("#!/bin/sh\n")
 
@@ -2486,7 +2620,8 @@ class WatchCliTests(unittest.TestCase):
         for a in argv:
             self.assertNotIn("--dangerously-skip-permissions", a)
             self.assertNotIn("--bare", a)
-            self.assertEqual(a[a.index("--allowedTools") + 1:], [self.TOOL])
+            self.assertEqual(a[a.index("--allowedTools") + 1:a.index("--disallowedTools")], [self.TOOL])
+            self.assertEqual(a[a.index("--disallowedTools") + 1:], list(wr.PROTECTED_DENY))
         self.assertEqual(wf.fake_claude_cwds(self.fake), [str(self.repo)] * 2)
         st = ws.load(self.repo)
         self.assertAlmostEqual(st["spend_usd"], 0.5)

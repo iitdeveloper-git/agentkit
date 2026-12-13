@@ -1446,6 +1446,73 @@ class WatchDriveTests(unittest.TestCase):
         self.assertEqual(self._drive(self._runner([])), "paused")
         self.assertEqual(self.calls, [])
 
+    # -- Task 9 re-review I-A: a paid call whose cost cannot be recorded must never be followed by another call
+    def _flaky_add_spend(self, fails: int, exc: Exception):
+        real, left, seen = ws.add_spend, [fails], []
+
+        def add_spend(root, usd, today):
+            seen.append(usd)
+            if left[0] != 0:
+                left[0] -= 1
+                raise exc
+            return real(root, usd, today)
+
+        return add_spend, seen
+
+    def _drive_sleepless(self, runner, sleeps: list) -> str:
+        return wi.drive_feature(self.repo, self.cfg, runner, wr.START_PROMPT("a1"), now=self.now, inbox_id="a1",
+                                sleep=sleeps.append)
+
+    def test_spend_recorded_after_one_failed_write_is_charged_once_and_drive_continues(self) -> None:
+        self._set_feature(self._engine_state("FEAT-001", "a1"))
+        steps = [{"set_feature": {"id": "FEAT-001", "stage": "research"}, "cost": 0.25},
+                 {"set_feature": {"id": "FEAT-001", "status": "done"}, "cost": 0.25}]
+        fake, seen = self._flaky_add_spend(1, ws.StateBusy("busy"))
+        sleeps: list = []
+        with wf.FakeConsole() as con, con.patch_env(), mock.patch.object(ws, "add_spend", fake):
+            con.queue("a1", "x", status="in_progress")
+            self.assertEqual(self._drive_sleepless(self._runner(steps), sleeps), "done")
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self._state()["spend_usd"], 0.5)  # each call charged exactly once
+        self.assertEqual(len(seen), 3)  # one failed write + one retry + the second call's charge
+        self.assertEqual(len(sleeps), 1)
+        self.assertIsNone(ws.paused(self.repo))
+
+    def test_spend_that_cannot_be_recorded_pauses_and_stops_driving(self) -> None:
+        self._set_feature(self._engine_state("FEAT-001", "a1"))
+        steps = [{"set_feature": {"id": "FEAT-001", "stage": "research"}, "cost": 0.75},
+                 {"set_feature": {"id": "FEAT-001", "status": "done"}, "cost": 0.25}]
+        fake, seen = self._flaky_add_spend(-1, OSError("disk full api_key=hunter2hunter2"))
+        sleeps: list = []
+        with wf.FakeConsole() as con, con.patch_env(), mock.patch.object(ws, "add_spend", fake):
+            con.queue("a1", "x", status="in_progress")
+            status = self._drive_sleepless(self._runner(steps), sleeps)
+            handler = wi.make_handler(self.repo, self.cfg, self._runner(steps[1:]), now=self.now)
+            for _ in range(2):  # later polls see PAUSE: still no call
+                self.assertEqual(self._once(handler), 0)
+        self.assertEqual(status, "paused")
+        self.assertEqual(len(self.calls), 1)  # never a second paid call
+        self.assertEqual(len(seen), 4)  # first try + 3 retries
+        self.assertEqual(len(sleeps), 3)
+        reason = ws.paused(self.repo)
+        self.assertTrue(reason.startswith("could not record spend of $0.75: "), reason)
+        self.assertIn("disk full", reason)
+        self.assertNotIn("hunter2hunter2", reason)
+
+    def test_spend_and_pause_both_unwritable_stops_loop_with_2(self) -> None:
+        self._set_feature(self._engine_state("FEAT-001", "a1"))
+        steps = [{"set_feature": {"id": "FEAT-001", "stage": "research"}, "cost": 0.25},
+                 {"set_feature": {"id": "FEAT-001", "status": "done"}, "cost": 0.25}]
+        fake, _ = self._flaky_add_spend(-1, OSError("disk full"))
+        with wf.FakeConsole() as con, con.patch_env(), mock.patch.object(ws, "add_spend", fake), \
+                mock.patch.object(ws, "pause", side_effect=OSError("read-only fs")), \
+                mock.patch.object(ws, "record_failure", side_effect=AssertionError("must not count as a failure")):
+            con.queue("a1", "x", status="in_progress")
+            handler = wi.make_handler(self.repo, self.cfg, self._runner(steps), now=self.now, sleep=lambda s: None)
+            self.assertEqual(self._once(handler), 2)
+        self.assertEqual(len(self.calls), 1)
+        self.assertTrue(issubclass(wi.SpendUnrecordable, Exception))
+
     # -- review round 1: owner gate (C1), halt on failure (I1), real signature (I2), M2, M3
     def _engine_state(self, fid: str, inbox_id: str, tasks: dict | None = None, **extra) -> dict:
         """Shaped like feature_state.create_feature + feature_steps._create_tasks/make_job output."""
@@ -2241,6 +2308,13 @@ class WatchCliTests(unittest.TestCase):
         res = self._cli("--status")
         self.assertNotIn("warning", res.stderr)
 
+    def test_budget_value_indented_three_spaces_warns(self) -> None:
+        self._ready(enabled=False, extra="budget:\n   daily_usd_soft_cap: 2\n")
+        res = self._cli("--status")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("warning: budget.daily_usd_soft_cap", res.stderr)
+        self.assertIn("$10.00", res.stdout)  # the default cap is what applies
+
     def test_budget_key_under_another_section_does_not_warn(self) -> None:
         self._ready(enabled=False, extra="budget:\n  daily_usd_soft_cap: 2\nreview:\n  budget: 5\n")
         res = self._cli("--status")
@@ -2327,6 +2401,14 @@ class WatchCliTests(unittest.TestCase):
         self.assertIn("would answer FEAT-001", res.stdout)
         self.assertIn("would answer FEAT-002", res.stdout)
         self.assertEqual(con.statuses, [])
+
+    def test_main_resets_stdout_gone_flag(self) -> None:
+        self._ready()
+        wi._STDOUT_GONE[0] = True
+        self.addCleanup(wi._STDOUT_GONE.__setitem__, 0, False)
+        with contextlib.chdir(self.repo), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(wi.main(["--status"]), 0)
+        self.assertFalse(wi._STDOUT_GONE[0])
 
     def test_status_shows_non_finite_cooldown_as_na(self) -> None:
         self._ready()

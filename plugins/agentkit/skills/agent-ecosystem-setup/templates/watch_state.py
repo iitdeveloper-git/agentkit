@@ -175,6 +175,12 @@ def record_failure(root: Path, reason: str, now: float, cooldown_s: int, limit: 
     return False
 
 
+def pause(root: Path, reason: str) -> None:
+    """Write the PAUSE kill switch (under the state lock, so a concurrent --resume cannot unlink it unseen)."""
+    with state_lock(root):
+        _atomic_write(root, PAUSE_NAME, (reason.strip() or EMPTY_REASON) + "\n")
+
+
 def record_success(root: Path) -> None:
     with state_lock(root):
         state = load(root)

@@ -357,6 +357,8 @@ def run_forever(root: Path, cfg: WatchConfig, *, once: bool = False, sleep=time.
                         attempt = 0  # NOTE: no record_success here; the handler owns success/failure accounting
                     except (KeyboardInterrupt, SystemExit):
                         raise
+                    except SpendUnrecordable:  # a paid call's cost is unrecorded and PAUSE unwritable: fail closed
+                        return 2
                     except Exception as exc:
                         error = True
                         attempt += 1
@@ -506,9 +508,37 @@ def _spent_today(root: Path, today: str) -> float:
     return float(state["spend_usd"]) if state["date"] == today else 0.0
 
 
-def _charge(root: Path, result: watch_runner.RunResult, budget: float, today: str) -> None:
-    """Ruling 5: an unknown cost is charged as the full per-call cap. A Popen failure is known 0.0."""
-    watch_state.add_spend(root, result.cost_usd if result.cost_known else budget, today)
+CHARGE_RETRIES = 3
+CHARGE_RETRY_S = 0.5
+
+
+class SpendUnrecordable(Exception):
+    """A paid call's cost could not be recorded and PAUSE could not be written either: run_forever returns 2."""
+
+
+def _charge(root: Path, cost: float, today: str, sleep: Callable[[float], None]) -> str | None:
+    """Record a paid call's cost: one try plus CHARGE_RETRIES retries. None when recorded.
+
+    If it still fails, writes PAUSE and returns its reason (the caller stops driving: never another call on an
+    under-counted budget). If PAUSE cannot be written either, raises SpendUnrecordable."""
+    err: Exception | None = None
+    for attempt in range(CHARGE_RETRIES + 1):
+        try:
+            watch_state.add_spend(root, cost, today)
+            return None
+        except Exception as exc:
+            err = exc
+            if attempt < CHARGE_RETRIES:
+                sleep(CHARGE_RETRY_S)
+    reason = _clean_note(f"could not record spend of ${cost:.2f}: {type(err).__name__}: {_safe_str(err)}", MAX_REASON)
+    try:
+        watch_state.pause(root, reason)
+    except Exception as exc:
+        print(f"watch-inbox: {reason}; PAUSE could not be written either ({type(exc).__name__}); stopping",
+              file=sys.stderr, flush=True)
+        raise SpendUnrecordable(reason) from exc
+    print(f"watch-inbox: {reason}; paused", file=sys.stderr, flush=True)
+    return reason
 
 
 def _is_paused(root: Path) -> bool:
@@ -608,7 +638,8 @@ def _budget_stop(root: Path, inbox_id: str, feature_id: str, spent: float, cap: 
 
 
 def drive_feature(root: Path, cfg: WatchConfig, runner: Runner, first_prompt: str, *, now: Callable[[], float],
-                  inbox_id: str = "", feature_id: str = "", emit_fn=None) -> str:
+                  inbox_id: str = "", feature_id: str = "", emit_fn=None,
+                  sleep: Callable[[float], None] = time.sleep) -> str:
     """Telemetry wrapper around _drive: watch_run_started, then watch_run_finished (even when _drive raises)."""
     _require_tools(cfg)
     tally = {"calls": 0, "cost": 0.0}
@@ -616,14 +647,14 @@ def drive_feature(root: Path, cfg: WatchConfig, runner: Runner, first_prompt: st
     status = "error"
     try:
         status = _drive(root, cfg, runner, first_prompt, now=now, inbox_id=inbox_id, feature_id=feature_id,
-                        emit_fn=emit_fn, tally=tally)
+                        emit_fn=emit_fn, tally=tally, sleep=sleep)
         return status
     finally:
         _safe_emit(emit_fn, root, "watch_run_finished", inbox_id=inbox_id, feature_id=feature_id, ok=status in SUCCESS, calls=tally["calls"], cost_usd=tally["cost"], status=status)
 
 
 def _drive(root: Path, cfg: WatchConfig, runner: Runner, first_prompt: str, *, now: Callable[[], float],
-           inbox_id: str, feature_id: str, emit_fn, tally: dict) -> str:
+           inbox_id: str, feature_id: str, emit_fn, tally: dict, sleep: Callable[[float], None]) -> str:
     """Run `claude -p` calls for one feature until it stops.
     Returns done|ended|stopped|waiting-ceo|waiting-owner|failed|budget|paused.
 
@@ -649,9 +680,13 @@ def _drive(root: Path, cfg: WatchConfig, runner: Runner, first_prompt: str, *, n
             return _fail(root, cfg, now, inbox_id, feature_id, f"exceeded max_run_hours ({cfg.max_run_hours} h)", emit_fn)
         result = runner(prompt, budget, remaining)
         calls += 1
-        _charge(root, result, budget, today)
-        # NOTE: an unknown cost is charged as the full per-call cap: a conservative charge, not a measured cost
-        tally["calls"], tally["cost"] = calls, tally["cost"] + (result.cost_usd if result.cost_known else budget)
+        # Ruling 5: an unknown cost is charged as the full per-call cap (conservative, not measured)
+        cost = result.cost_usd if result.cost_known else budget
+        unrecorded = _charge(root, cost, today, sleep)
+        tally["calls"], tally["cost"] = calls, tally["cost"] + cost
+        if unrecorded is not None:  # spend not counted: PAUSE is written, never make another call
+            _safe_emit(emit_fn, root, "watch_paused", reason=unrecorded)
+            return "paused"
         if not result.ok:
             return _fail(root, cfg, now, inbox_id, feature_id, result.error, emit_fn)
         feature = _find_feature(root, inbox_id, feature_id)
@@ -677,7 +712,8 @@ def _drive(root: Path, cfg: WatchConfig, runner: Runner, first_prompt: str, *, n
 
 
 def make_handler(root: Path, cfg: WatchConfig, runner: Runner | None = None, *,
-                 now: Callable[[], float] = time.time, emit_fn=None) -> Callable[[Action], None]:
+                 now: Callable[[], float] = time.time, emit_fn=None,
+                 sleep: Callable[[float], None] = time.sleep) -> Callable[[Action], None]:
     """The real on_action for run_forever. runner=None means claude_runner(root, cfg).
     Unexpected exceptions propagate (run_forever counts them)."""
     root = Path(root)
@@ -691,10 +727,11 @@ def make_handler(root: Path, cfg: WatchConfig, runner: Runner | None = None, *,
     def handle(action: Action) -> None:
         if action.kind == "start":
             finish(drive_feature(root, cfg, run, watch_runner.START_PROMPT(action.inbox_id), now=now,
-                                 inbox_id=action.inbox_id, emit_fn=emit_fn))
+                                 inbox_id=action.inbox_id, emit_fn=emit_fn, sleep=sleep))
         elif action.kind == "resume":
             finish(drive_feature(root, cfg, run, watch_runner.RESUME_PROMPT(action.feature_id), now=now,
-                                 inbox_id=action.inbox_id, feature_id=action.feature_id, emit_fn=emit_fn))
+                                 inbox_id=action.inbox_id, feature_id=action.feature_id, emit_fn=emit_fn,
+                                 sleep=sleep))
         elif action.kind == "answer":
             import feature_steps
             feature_inbox.sync_replies(feature_state.main_root(root), feature_steps.answer)
@@ -718,16 +755,43 @@ def _err(msg: str) -> None:
     print(f"watch-inbox: {msg}", file=sys.stderr, flush=True)
 
 
+def _budget_block_keys(lines: list[str]) -> list[str]:
+    """Keys written on the lines inside the top-level `budget:` block (up to the next column-0 line)."""
+    keys, inside = [], False
+    for line in lines:
+        body = line.split("#", 1)[0].rstrip()
+        if not body.strip():
+            continue
+        if not body[0].isspace():
+            inside = re.match(r"budget\s*:", body) is not None
+            continue
+        m = re.match(r"\s+([A-Za-z_][A-Za-z0-9_]*)\s*:", body)
+        if inside and m:
+            keys.append(m.group(1))
+    return keys
+
+
 def budget_warnings(root: Path) -> list[str]:
-    """Warn when there is no top-level `budget:` but an indented one: the shared YAML parser ignores it silently
-    and the default cap applies. Never raises."""
+    """Budget settings the shared YAML parser ignored silently (the default cap then applies). Never raises.
+
+    Warns for an indented `budget:` when there is no top-level one, and for a key inside the top-level `budget:`
+    block that the parser did not read (wrong indentation). An indented `budget:` in another section is fine."""
     try:
-        lines = (Path(root) / "ecosystem.yaml").read_text(encoding="utf-8").splitlines()
+        text = (Path(root) / "ecosystem.yaml").read_text(encoding="utf-8")
+        parsed = parse_yaml_subset(text).get("budget")
     except Exception:
         return []
-    top = any(re.match(r"budget\s*:", line) for line in lines)
-    indented = any(re.match(r"[ \t]+budget\s*:", line) for line in lines)
-    return ["budget: is indented; it must start at column 0 or its values are ignored"] if indented and not top else []
+    lines = text.splitlines()
+    if not any(re.match(r"budget\s*:", line) for line in lines):
+        indented = any(re.match(r"[ \t]+budget\s*:", line) for line in lines)
+        return ["budget: is indented; it must start at column 0 or its values are ignored"] if indented else []
+    read = parsed if isinstance(parsed, dict) else {}
+    out: list[str] = []
+    for key in _budget_block_keys(lines):
+        w = f"budget.{key} was not read (indent it exactly 2 spaces under budget:); the default applies"
+        if key not in read and w not in out:
+            out.append(w)
+    return out
 
 
 def _load_cfg(root: Path) -> WatchConfig:
@@ -872,7 +936,7 @@ def cmd_watch(root: Path, cfg: WatchConfig, once: bool, dry_run: bool) -> int:
     finally:
         os.close(fd)
     if rc == 2:  # run_forever: a failure could not be recorded; state is the problem, not the self-check
-        _err("stopped: a failure could not be recorded in .agentkit/watch-state.json")
+        _err("stopped: a failure or a spend could not be recorded in .agentkit/watch-state.json")
         return EXIT_CONFIG
     return rc
 
@@ -896,6 +960,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _STDOUT_GONE[0] = False
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.resume and (args.once or args.dry_run):

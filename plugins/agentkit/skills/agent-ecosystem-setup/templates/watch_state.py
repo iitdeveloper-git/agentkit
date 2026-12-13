@@ -11,12 +11,14 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 from pathlib import Path
 
 STATE_NAME = "watch-state.json"
 PAUSE_NAME = "PAUSE"
+EMPTY_REASON = "paused (no reason given)"
 
 
 class StateCorrupt(Exception):
@@ -42,6 +44,8 @@ def load(root: Path) -> dict:
         state = _default()
         state["date"] = str(data.get("date", ""))
         state["spend_usd"] = float(data.get("spend_usd", 0.0))
+        if not math.isfinite(state["spend_usd"]) or state["spend_usd"] < 0:
+            raise ValueError("spend_usd must be finite and non-negative")
         state["consecutive_failures"] = int(data.get("consecutive_failures", 0))
         state["cooldown_until"] = float(data.get("cooldown_until", 0.0))
         state["last_error"] = str(data.get("last_error", ""))
@@ -50,17 +54,16 @@ def load(root: Path) -> dict:
         raise StateCorrupt(f"{path}: {exc}") from exc
 
 
-def save(root: Path, state: dict) -> None:
+def _atomic_write(root: Path, name: str, text: str) -> None:
     d = agentkit_dir(root)
     d.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=STATE_NAME + ".", suffix=".tmp", dir=str(d))
+    fd, tmp = tempfile.mkstemp(prefix=name + ".", suffix=".tmp", dir=str(d))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(state, fh, indent=2, sort_keys=True)
-            fh.write("\n")
+            fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, d / STATE_NAME)
+        os.replace(tmp, d / name)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -69,7 +72,14 @@ def save(root: Path, state: dict) -> None:
         raise
 
 
+def save(root: Path, state: dict) -> None:
+    _atomic_write(root, STATE_NAME, json.dumps(state, indent=2, sort_keys=True) + "\n")
+
+
 def add_spend(root: Path, usd: float, today: str) -> float:
+    usd = float(usd)
+    if not math.isfinite(usd) or usd < 0:
+        raise ValueError("usd must be finite and non-negative")
     state = load(root)
     if state["date"] != today:
         state["date"] = today
@@ -86,9 +96,7 @@ def record_failure(root: Path, reason: str, now: float, cooldown_s: int, limit: 
     state["last_error"] = reason
     save(root, state)
     if state["consecutive_failures"] >= limit:
-        d = agentkit_dir(root)
-        d.mkdir(parents=True, exist_ok=True)
-        (d / PAUSE_NAME).write_text(reason + "\n", encoding="utf-8")
+        _atomic_write(root, PAUSE_NAME, (reason.strip() or EMPTY_REASON) + "\n")
         return True
     return False
 
@@ -105,4 +113,4 @@ def paused(root: Path) -> str | None:
     path = agentkit_dir(root) / PAUSE_NAME
     if not path.exists():
         return None
-    return path.read_text(encoding="utf-8", errors="replace").strip()
+    return path.read_text(encoding="utf-8", errors="replace").strip() or EMPTY_REASON

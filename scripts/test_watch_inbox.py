@@ -62,6 +62,42 @@ class WatchStateTests(unittest.TestCase):
         (d / "PAUSE").write_text("manual stop\n", encoding="utf-8")
         self.assertEqual(ws.paused(self.root), "manual stop")
 
+    def test_empty_pause_file_still_counts_as_paused(self) -> None:
+        d = ws.agentkit_dir(self.root)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "PAUSE").write_text("", encoding="utf-8")
+        reason = ws.paused(self.root)
+        self.assertTrue(reason)
+        self.assertIsNotNone(reason)
+
+    def test_record_failure_with_empty_reason_still_pauses_with_fallback_text(self) -> None:
+        self.assertTrue(ws.record_failure(self.root, "", 1000.0, 60, 1))
+        self.assertTrue(ws.paused(self.root))
+
+    def test_nan_or_negative_stored_spend_is_corrupt(self) -> None:
+        path = ws.agentkit_dir(self.root) / ws.STATE_NAME
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for raw in (b'{"spend_usd": NaN}', b'{"spend_usd": Infinity}', b'{"spend_usd": -1}'):
+            path.write_bytes(raw)
+            with self.assertRaises(ws.StateCorrupt):
+                ws.load(self.root)
+            self.assertEqual(path.read_bytes(), raw)
+
+    def test_add_spend_rejects_nan_and_negative(self) -> None:
+        for bad in (float("nan"), float("inf"), -0.01):
+            with self.assertRaises(ValueError):
+                ws.add_spend(self.root, bad, "2026-12-13")
+        self.assertEqual(ws.load(self.root)["spend_usd"], 0.0)
+
+    def test_valid_json_wrong_type_is_corrupt_and_untouched(self) -> None:
+        path = ws.agentkit_dir(self.root) / ws.STATE_NAME
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for raw in (b"[]", b'{"spend_usd": "x"}'):
+            path.write_bytes(raw)
+            with self.assertRaises(ws.StateCorrupt):
+                ws.load(self.root)
+            self.assertEqual(path.read_bytes(), raw)
+
 
 if __name__ == "__main__":
     unittest.main()

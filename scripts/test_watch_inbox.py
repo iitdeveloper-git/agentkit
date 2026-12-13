@@ -759,5 +759,173 @@ class WatchDecisionTests(unittest.TestCase):
         self.assertEqual(a.kind, "budget")
 
 
+class WatchLoopTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name).resolve()
+        self.cfg = wi.WatchConfig(enabled=True)
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        for args in (["init", "-q"], ["config", "user.name", "T"], ["config", "user.email", "t@example.com"],
+                     ["commit", "-q", "--allow-empty", "-m", "init"]):
+            subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
+        self.sleeps: list[float] = []
+
+    def _run(self, iterations: int, now=lambda: 1_800_000_000.0, on_action=None, **kw) -> tuple[int, str, str]:
+        """Run the loop for N iterations (the fake sleep raises _Stop after N sleeps); returns (rc, stdout, stderr)."""
+        import contextlib
+        import io
+
+        def sleep(sec: float) -> None:
+            self.sleeps.append(sec)
+            if len(self.sleeps) >= iterations:
+                raise wi._Stop()
+
+        out, err = io.StringIO(), io.StringIO()
+        extra = {"on_action": on_action} if on_action else {}
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = wi.run_forever(self.repo, self.cfg, sleep=sleep, now=now, **extra, **kw)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_backoff_grows_and_caps_at_300(self) -> None:
+        zero = lambda: 0.0  # noqa: E731
+        self.assertEqual([wi.backoff_seconds(a, 30, jitter=zero) for a in (1, 2, 3, 4)], [30, 60, 120, 240])
+        self.assertEqual(wi.backoff_seconds(5, 30, jitter=zero), 300)
+        self.assertEqual(wi.backoff_seconds(50, 30, jitter=lambda: 1.0), 300)
+        self.assertEqual(wi.backoff_seconds(1, 30, jitter=lambda: 1.0), 36)
+        self.assertEqual(wi.backoff_seconds(0, 30), 30)
+        with self.assertRaises(ValueError):
+            wi.backoff_seconds(1, 0)
+
+    def test_console_500_then_ok_recovers(self) -> None:
+        calls: list[wi.Action] = []
+        with wf.FakeConsole() as con, con.patch_env():
+            con.fail_next(2)
+            con.queue("a1", "do it")
+            rc, _, err = self._run(4, on_action=calls.append)
+        self.assertEqual(rc, 0)
+        self.assertGreaterEqual(self.sleeps[0], 30)   # attempt 1 backoff
+        self.assertGreaterEqual(self.sleeps[1], 60)   # attempt 2 backoff
+        self.assertLessEqual(self.sleeps[2], 33.0)    # recovered: back to poll_seconds + <=10% jitter
+        self.assertEqual([(a.kind, a.inbox_id) for a in calls[:1]], [("start", "a1")])
+        self.assertIn("500", err)
+
+    def test_console_down_never_crashes_or_spawns_claude(self) -> None:
+        fake = self.tmp / "fakebin"
+        fake.mkdir()
+        wf.make_fake_claude(fake, [])
+        calls: list[wi.Action] = []
+        with wf.FakeConsole() as con, con.patch_env():
+            con.fail_next(1000)
+            rc, _, _ = self._run(12, on_action=calls.append)
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [])
+        self.assertEqual(wf.fake_claude_calls(fake), [])
+        self.assertTrue(all(b <= 300 for b in self.sleeps))
+        self.assertEqual(self.sleeps[-1], 300)  # capped
+
+    def test_idle_poll_never_starts_claude(self) -> None:
+        fake = self.tmp / "fakebin"
+        fake.mkdir()
+        wf.make_fake_claude(fake, [])
+        calls: list[wi.Action] = []
+        with wf.FakeConsole() as con, con.patch_env():
+            rc, _, _ = self._run(5, on_action=calls.append)
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [])
+        self.assertEqual(wf.fake_claude_calls(fake), [])
+        self.assertTrue(all(30 <= s <= 33.0 for s in self.sleeps))
+
+    def test_default_on_action_never_launches_claude(self) -> None:
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "do it")
+            rc, out, _ = self._run(1)
+        self.assertEqual(rc, 0)
+        self.assertIn("would start a1", out)
+
+    def test_status_line_printed_only_on_change(self) -> None:
+        with wf.FakeConsole() as con, con.patch_env():
+            rc, out, _ = self._run(5)
+        self.assertEqual(len([ln for ln in out.splitlines() if "idle" in ln]), 1)
+        (self.repo / ".agentkit").mkdir(exist_ok=True)
+        (self.repo / ".agentkit" / "PAUSE").write_text("stop now\n")
+        self.sleeps.clear()
+        rc, out, _ = self._run(4)
+        self.assertEqual(len([ln for ln in out.splitlines() if "paused" in ln]), 1)
+        self.assertIn("stop now", out)
+
+    def test_state_error_backs_off_not_crash(self) -> None:
+        with mock.patch.object(wi, "next_action", side_effect=fs.StateError("bad")):
+            rc, _, err = self._run(3)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(self.sleeps), 3)
+        self.assertGreaterEqual(self.sleeps[1], 60)
+        self.assertIn("bad", err)
+
+    def test_on_action_exception_survives_but_keyboard_interrupt_does_not_loop(self) -> None:
+        def boom(a: wi.Action) -> None:
+            raise ValueError("handler blew up")
+
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "do it")
+            rc, _, err = self._run(3, on_action=boom)
+            self.assertEqual(rc, 0)
+            self.assertIn("handler blew up", err)
+            self.assertGreaterEqual(self.sleeps[1], 60)
+
+            def interrupt(a: wi.Action) -> None:
+                raise KeyboardInterrupt
+
+            self.assertEqual(self._run(3, on_action=interrupt)[0], 0)
+
+    def test_midnight_rollover_resets_spend_seen_by_loop(self) -> None:
+        ws.add_spend(self.repo, 50.0, "2026-12-12")
+        clock = [float(__import__("calendar").timegm((2026, 12, 12, 23, 59, 50)))]
+        self.assertEqual(time.strftime("%Y-%m-%d", time.gmtime(clock[0])), "2026-12-12")
+        kinds: list[str] = []
+        real = wi.next_action
+
+        def spy(*a, **k):
+            r = real(*a, **k)
+            kinds.append(r.kind)
+            return r
+
+
+        def now() -> float:
+            return clock[0]
+
+        import contextlib
+        import io
+
+        def sleep(sec: float) -> None:
+            clock[0] += 20.0
+            self.sleeps.append(sec)
+            if len(self.sleeps) >= 2:
+                raise wi._Stop()
+
+        with wf.FakeConsole() as con, con.patch_env(), mock.patch.object(wi, "next_action", spy), \
+                contextlib.redirect_stdout(io.StringIO()):
+            wi.run_forever(self.repo, self.cfg, sleep=sleep, now=now)
+        self.assertEqual(kinds, ["budget", "idle"])
+
+    def test_once_returns_after_one_iteration_without_sleeping(self) -> None:
+        calls: list[wi.Action] = []
+        slept: list[float] = []
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "do it")
+            rc = wi.run_forever(self.repo, self.cfg, once=True, sleep=slept.append, on_action=calls.append)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(slept, [])
+
+    def test_once_with_console_down_returns_nonzero_without_raising(self) -> None:
+        with wf.FakeConsole() as con, con.patch_env():
+            con.fail_next(5)
+            rc = wi.run_forever(self.repo, self.cfg, once=True, sleep=self.sleeps.append)
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.sleeps, [])
+
+
 if __name__ == "__main__":
     unittest.main()

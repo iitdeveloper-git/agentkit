@@ -10,10 +10,15 @@ from __future__ import annotations
 import json
 import math
 import os
+import random
 import re
 import shutil
+import sys
+import time
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 import console_inbox
 import feature_inbox
@@ -192,3 +197,66 @@ def next_action(root: Path, cfg: WatchConfig, now: float, today: str) -> Action:
             return Action("invalid", inbox_id=iid, reason="inbox id has unsafe characters; not starting it")
         return Action("start", inbox_id=iid)
     return Action("idle", reason=skipped)
+
+
+class _Stop(BaseException):
+    """Private: lets tests end a non-once loop cleanly (raised from the injected sleep)."""
+
+
+_ACT = ("start", "resume", "answer", "invalid")
+
+
+def backoff_seconds(attempt: int, base: int, cap: int = 300, jitter: Callable[[], float] = random.random) -> float:
+    """Exponential backoff base*2**(attempt-1), capped, plus up to 20% jitter, never above cap."""
+    if base <= 0:
+        raise ValueError("base must be > 0")
+    if attempt <= 0:
+        return float(base)
+    raw = float(min(cap, base * 2 ** min(attempt - 1, 32)))
+    return min(float(cap), raw * (1 + 0.2 * jitter()))
+
+
+def _default_on_action(action: Action) -> None:
+    print(f"watch-inbox: would {action.kind} {action.inbox_id or action.feature_id}", flush=True)
+
+
+def run_forever(root: Path, cfg: WatchConfig, *, once: bool = False, sleep=time.sleep, now=time.time,
+                on_action: Callable[[Action], None] = _default_on_action) -> int:
+    """Poll loop. Console/state errors back off and retry; never raises. Returns only for `once` or Ctrl-C."""
+    root = Path(root)
+    attempt = 0
+    last: tuple | None = None
+
+    def pause() -> None:
+        sleep(cfg.poll_seconds * (1 + 0.1 * random.random()))
+
+    try:
+        while True:
+            error = False
+            try:
+                t = now()
+                today = datetime.fromtimestamp(t, timezone.utc).date().isoformat()
+                action = next_action(root, cfg, t, today)
+                if action.kind in _ACT:
+                    last = None
+                    on_action(action)
+                else:
+                    key = (action.kind, action.reason)
+                    if key != last:
+                        last = key
+                        print(f"watch-inbox: {action.kind}" + (f": {action.reason}" if action.reason else ""), flush=True)
+                attempt = 0
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except Exception as exc:  # transport, StateError, handler bugs: back off, never crash
+                error = True
+                attempt += 1
+                print(f"watch-inbox: error ({type(exc).__name__}): {exc}; retry {attempt}", file=sys.stderr, flush=True)
+            if once:
+                return 1 if error else 0
+            if error:
+                sleep(backoff_seconds(attempt, cfg.poll_seconds))
+            else:
+                pause()
+    except (KeyboardInterrupt, _Stop):
+        return 0

@@ -335,6 +335,8 @@ def run_forever(root: Path, cfg: WatchConfig, *, once: bool = False, sleep=time.
                 attempt += 1
                 print(f"watch-inbox: error ({type(exc).__name__}): {_safe_str(exc)[:300]}; retry {attempt}", file=sys.stderr, flush=True)
             else:
+                if action.kind != "paused":
+                    _LAST_PAUSED[0] = None  # the pause cleared: a later pause with the same text is news again
                 if action.kind == "paused" and hb_kind != "paused" and _clean_note(action.reason, MAX_REASON) != _LAST_PAUSED[0]:
                     _safe_emit(emit_fn, root, "watch_paused", reason=_clean_note(action.reason, MAX_REASON))
                 beat(_STATE_KIND.get(action.kind, "running"), t, today)

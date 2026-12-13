@@ -1881,6 +1881,20 @@ class WatchTelemetryTests(unittest.TestCase):
         self.loop(2)  # a fresh run_forever (restart) tells the Console again
         self.assertEqual(self.types().count("watch_paused"), 2)
 
+    def test_same_pause_reason_after_clear_emits_again_in_one_run(self) -> None:
+        pause = self.repo / ".agentkit" / "PAUSE"
+        pause.parent.mkdir(exist_ok=True)
+        pause.write_text("owner pause\n")
+
+        def toggle(n: int) -> None:
+            if n == 1:
+                pause.unlink()  # owner resumed; next poll is idle
+            elif n == 2:
+                pause.write_text("owner pause\n")  # paused again, same text
+
+        self.loop(4, on_sleep=toggle)
+        self.assertEqual(self.types().count("watch_paused"), 2)
+
     def test_drive_that_raises_emits_finished_with_status_error(self) -> None:
         def runner(prompt, budget, timeout_s):
             raise RuntimeError("runner exploded")

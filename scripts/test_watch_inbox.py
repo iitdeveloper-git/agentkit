@@ -17,6 +17,10 @@ SKILL = Path(__file__).resolve().parents[1] / "plugins" / "agentkit" / "skills" 
 TEMPLATES = SKILL / "templates"
 sys.path.insert(0, str(TEMPLATES))
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import watch_fakes as wf  # noqa: E402
+import console_inbox as ci  # noqa: E402
+import feature_state as fs  # noqa: E402
 import watch_state as ws  # noqa: E402
 import watch_inbox as wi  # noqa: E402
 import watch_runner as wr  # noqa: E402
@@ -361,6 +365,95 @@ class WatchRunnerTests(unittest.TestCase):
         r = wr.run_claude([self.fake, "exit3"], self.dir, 20)
         self.assertFalse(r.ok)
         self.assertTrue(r.error)
+
+
+class WatchFakesTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def test_fake_console_claim_is_atomic(self) -> None:
+        import threading
+        import urllib.error
+
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("i1", "do it")
+            codes: list[int] = []
+
+            def go() -> None:
+                try:
+                    ci.claim_item("i1")
+                    codes.append(200)
+                except urllib.error.HTTPError as exc:
+                    codes.append(exc.code)
+
+            threads = [threading.Thread(target=go) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(sorted(codes), [200, 409])
+            self.assertEqual(ci.list_inbox("queued"), [])
+            self.assertEqual([i["inbox_id"] for i in ci.list_inbox("in_progress")], ["i1"])
+            ci.update_status("i1", "done", role="agent", note="ok")
+            self.assertEqual(con.statuses, [("i1", "done", "ok")])
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                ci.claim_item("nope")
+            self.assertEqual(cm.exception.code, 404)
+
+    def test_fake_console_reply_is_seen_by_pull_reply(self) -> None:
+        import feature_inbox as fi
+
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("i1", "do it", status="in_progress")
+            con.reply("i1", "use sqlite")
+            self.assertEqual(fi.pull_reply({"status": "waiting-ceo", "inbox_id": "i1"}), "use sqlite")
+
+    def test_fake_console_fail_next_then_recovers(self) -> None:
+        import urllib.error
+
+        with wf.FakeConsole() as con, con.patch_env():
+            con.fail_next(2, code=503)
+            for _ in range(2):
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    ci.list_inbox()
+                self.assertEqual(cm.exception.code, 503)
+            self.assertEqual(ci.list_inbox(), [])
+            self.assertEqual(len(con.calls), 3)
+            self.assertEqual(con.calls[0][0], "GET")
+
+    def test_fake_claude_replays_scenario_and_counts_calls(self) -> None:
+        d = self.root / "bin"
+        d.mkdir()
+        exe = wf.make_fake_claude(d, [{"cost": 0.5}, {"cost": None, "is_error": True, "exit": 1}, {"garbage": True}])
+        outs = [subprocess.run([str(exe), "-p", f"x{i}"], capture_output=True, text=True, cwd=self.root) for i in range(4)]
+        first = json.loads(outs[0].stdout)
+        self.assertEqual(first["total_cost_usd"], 0.5)
+        self.assertFalse(first["is_error"])
+        second = json.loads(outs[1].stdout)
+        self.assertTrue(second["is_error"])
+        self.assertNotIn("total_cost_usd", second)
+        self.assertEqual(outs[1].returncode, 1)
+        with self.assertRaises(ValueError):
+            json.loads(outs[2].stdout)
+        self.assertEqual(outs[3].returncode, 99)
+        self.assertEqual([c[-1] for c in wf.fake_claude_calls(d)], ["x0", "x1", "x2", "x3"])
+
+    def test_fake_claude_set_feature_effect_round_trips_through_feature_state(self) -> None:
+        d = self.root / "bin"
+        d.mkdir()
+        repo = self.root / "repo"
+        repo.mkdir()
+        step = {"effects": [
+            {"set_feature": {"id": "FEAT-1", "status": "waiting-ceo", "inbox_id": "i9"}},
+            {"touch": "sub/dir/file.txt"},
+        ]}
+        exe = wf.make_fake_claude(d, [step])
+        subprocess.run([str(exe)], capture_output=True, text=True, cwd=repo, check=True)
+        feats = fs.all_features(repo)
+        self.assertEqual([(f["id"], f["status"], f["inbox_id"]) for f in feats], [("FEAT-1", "waiting-ceo", "i9")])
+        self.assertTrue((repo / "sub/dir/file.txt").exists())
 
 
 if __name__ == "__main__":

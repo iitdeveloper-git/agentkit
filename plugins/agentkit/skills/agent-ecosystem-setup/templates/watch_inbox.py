@@ -216,6 +216,16 @@ def backoff_seconds(attempt: int, base: int, cap: int = 300, jitter: Callable[[]
     return min(float(cap), raw * (1 + 0.2 * jitter()))
 
 
+def _safe_str(exc: BaseException) -> str:
+    """Never raises: str(exc), else repr(exc), else the type name."""
+    for fn in (str, repr):
+        try:
+            return fn(exc)
+        except Exception:
+            pass
+    return type(exc).__name__
+
+
 def _default_on_action(action: Action) -> None:
     print(f"watch-inbox: would {action.kind} {action.inbox_id or action.feature_id}", flush=True)
 
@@ -224,8 +234,8 @@ def run_forever(root: Path, cfg: WatchConfig, *, once: bool = False, sleep=time.
                 on_action: Callable[[Action], None] = _default_on_action) -> int:
     """Poll loop. Console/state errors back off and retry; never raises. Returns only for `once` or Ctrl-C.
 
-    on_action exceptions also call watch_state.record_failure (3 in a row trip PAUSE); a corrupt state file
-    stops the loop with 2. A normal on_action return does not touch the failure counter (the handler owns it).
+    on_action exceptions also call watch_state.record_failure (3 in a row trip PAUSE); a failure that cannot be
+    recorded (corrupt state, OSError, anything) stops the loop with 2. A normal on_action return does not touch the failure counter (the handler owns it).
     `once=True` runs one iteration and returns 1 if it errored, else 0."""
     root = Path(root)
     attempt = 0
@@ -246,7 +256,7 @@ def run_forever(root: Path, cfg: WatchConfig, *, once: bool = False, sleep=time.
             except Exception as exc:  # Console/transport/StateError: back off only, never counts toward PAUSE
                 error = True
                 attempt += 1
-                print(f"watch-inbox: error ({type(exc).__name__}): {exc}; retry {attempt}", file=sys.stderr, flush=True)
+                print(f"watch-inbox: error ({type(exc).__name__}): {_safe_str(exc)[:300]}; retry {attempt}", file=sys.stderr, flush=True)
             else:
                 if action.kind in _ACT:
                     last = None
@@ -258,12 +268,18 @@ def run_forever(root: Path, cfg: WatchConfig, *, once: bool = False, sleep=time.
                     except Exception as exc:
                         error = True
                         attempt += 1
-                        reason = f"on_action {action.kind} raised {type(exc).__name__}: {exc}"[:300]
-                        print(f"watch-inbox: {reason}; retry {attempt}", file=sys.stderr, flush=True)
                         try:
+                            reason = f"on_action {action.kind} raised {type(exc).__name__}: {_safe_str(exc)}"[:300]
+                            print(f"watch-inbox: {reason}; retry {attempt}", file=sys.stderr, flush=True)
                             watch_state.record_failure(root, reason, now(), 300, cfg.max_consecutive_failures)
-                        except watch_state.StateCorrupt as sc:
-                            print(f"watch-inbox: cannot record failure, state is corrupt: {sc}", file=sys.stderr, flush=True)
+                        except (KeyboardInterrupt, SystemExit):
+                            raise
+                        except BaseException as rec:  # unrecordable failure: fail closed, never relaunch unaccounted
+                            try:
+                                print(f"watch-inbox: cannot record failure ({type(rec).__name__}): "
+                                      f"{_safe_str(rec)[:300]}; stopping", file=sys.stderr, flush=True)
+                            except Exception:
+                                pass
                             return 2
                 else:
                     attempt = 0

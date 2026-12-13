@@ -872,6 +872,7 @@ class WatchLoopTests(unittest.TestCase):
             rc, _, err = self._run(3, on_action=boom)
             self.assertEqual(rc, 0)
             self.assertIn("handler blew up", err)
+            # handler errors rely on the 300 s cooldown, not backoff growth (Console-error growth is tested above)
             self.assertGreaterEqual(self.sleeps[0], 30)  # error backoff; then cooldown (fixed clock) polls normally
             self.assertEqual(len(self.sleeps), 3)
 
@@ -982,7 +983,7 @@ class WatchLoopTests(unittest.TestCase):
             rc, _, err = self._clock_run(10, corrupt_then_boom)
         self.assertEqual(rc, 2)
         self.assertEqual(self.sleeps, [])
-        self.assertIn("corrupt", err)
+        self.assertIn("StateCorrupt", err)
 
     def test_system_exit_from_on_action_propagates(self) -> None:
         def die(a: wi.Action) -> None:
@@ -1018,6 +1019,38 @@ class WatchLoopTests(unittest.TestCase):
                 con.fail_next(100)
                 self._run(6)
         self.assertEqual(wf.fake_claude_calls(fake), [])
+
+    def test_exception_with_raising_str_still_counts_and_loop_survives(self) -> None:
+        class Nasty(Exception):
+            def __str__(self) -> str:
+                raise RuntimeError("str failed")
+
+        def boom(a: wi.Action) -> None:
+            raise Nasty()
+
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "do it")
+            rc, _, _ = self._clock_run(1, boom)
+        self.assertEqual(rc, 0)
+        st = ws.load(self.repo)
+        self.assertEqual(st["consecutive_failures"], 1)
+        self.assertIn("Nasty", st["last_error"])
+
+    def test_record_failure_oserror_stops_loop_with_2(self) -> None:
+        calls: list[wi.Action] = []
+
+        def boom(a: wi.Action) -> None:
+            calls.append(a)
+            raise ValueError("x")
+
+        with wf.FakeConsole() as con, con.patch_env(), \
+                mock.patch.object(ws, "record_failure", side_effect=OSError("disk full")):
+            con.queue("a1", "do it")
+            rc, _, err = self._clock_run(5, boom)
+        self.assertEqual(rc, 2)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.sleeps, [])
+        self.assertIn("disk full", err)
 
     def test_once_with_console_down_returns_nonzero_without_raising(self) -> None:
         with wf.FakeConsole() as con, con.patch_env():

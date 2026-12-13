@@ -134,6 +134,13 @@ def list_inbox(status: str = "queued") -> list[dict[str, Any]]:
     return list(res.get("items") or [])
 
 
+def get_item(inbox_id: str, status: str = "") -> dict[str, Any] | None:
+    for item in list_inbox(status=status):
+        if str(item.get("inbox_id") or "") == inbox_id:
+            return item
+    return None
+
+
 def claim_item(inbox_id: str) -> dict[str, Any]:
     res = _request("POST", f"/api/v1/inbox/{urllib.parse.quote(inbox_id)}/claim", {})
     return dict(res.get("item") or {})

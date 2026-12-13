@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.3.5-3b82f6?style=for-the-badge" alt="Version 1.3.5" />
+  <img src="https://img.shields.io/badge/version-1.4.0-3b82f6?style=for-the-badge" alt="Version 1.4.0" />
   <img src="https://img.shields.io/badge/status-stable-22c55e?style=for-the-badge" alt="Status: stable" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-22c55e?style=for-the-badge" alt="Apache 2.0 License" /></a>
 </p>
@@ -335,7 +335,7 @@ Open-source reusable GitHub Actions for CI, security scans, Docker builds, rollb
 
 ## 🌙 Run it unattended
 
-`scripts/agents/watch-inbox` polls the Console inbox and drives queued requirements through `/feature` with headless `claude -p` runs, so you do not need a session open. It is off by default and costs nothing while the inbox is idle. It only works on a project that has the engine installed (`scaffold.sh`, or `scaffold.sh --upgrade` for an older repo).
+`scripts/agents/watch-inbox` polls the Console inbox and drives queued requirements through `/feature` with headless `claude -p` runs, so you do not need a session open. It is off by default and costs nothing while the inbox is idle. It needs the **full AgentKit setup** before you enable it: the `agent-ecosystem-setup` skill phase that wires the `guard-check` PreToolUse hook in `.claude/settings.json`. Running `scaffold.sh` alone installs the command but not that hook, so `watch-inbox` exits 2 and prints the reason. Check at any time with `scripts/agents/watch-inbox --status` or `--dry-run --once`: both print the self-check result. For an existing repo, `scaffold.sh --upgrade` installs the watcher files but does not add the `watch:` block (an existing `ecosystem.yaml` is never overwritten): copy it by hand from `templates/ecosystem.yaml`.
 
 **Turn it on safely**
 
@@ -343,7 +343,21 @@ Open-source reusable GitHub Actions for CI, security scans, Docker builds, rollb
    ```
    scripts/agents/watch-inbox --dry-run --once
    ```
-2. Review `watch.allowed_tools` in `ecosystem.yaml` (a commented `watch:` block ships with the template; an empty list fails the startup check), then set `watch.enabled: true`.
+2. Review `watch.allowed_tools` in `ecosystem.yaml` (a commented `watch:` block ships with the template; an empty list fails the startup check). A starting point you must review, least privilege (no push, reset, clean, checkout or curl); add your own test command from `commands.test`:
+   ```
+   allowed_tools:
+     - "Bash(scripts/agents/feature:*)"
+     - "Bash(git add:*)"
+     - "Bash(git commit:*)"
+     - "Bash(git status:*)"
+     - "Bash(git diff:*)"
+     - "Bash(git log:*)"
+     - "Read"
+     - "Edit"
+     - "Write"
+     # - "Bash(pytest:*)"
+   ```
+  , then set `watch.enabled: true`.
 3. Start it: `scripts/agents/watch-inbox` (or `--once` for a single poll).
 
 **Control it**
@@ -365,7 +379,7 @@ Open-source reusable GitHub Actions for CI, security scans, Docker builds, rollb
 | 4 | config or state error: bad `ecosystem.yaml`, not a git repo, corrupt or busy `watch-state.json`, or a failure that could not be recorded |
 | 64 | usage error |
 
-**Safety.** Every run gets an explicit `--allowedTools` allowlist from `watch.allowed_tools`; `--dangerously-skip-permissions` is never used. The watcher refuses to start unless `.claude/settings.json` registers the `guard-check` PreToolUse hook. The prompt carries only the inbox id, never the requirement text. Spend is capped by `budget.daily_usd_soft_cap` and `budget.max_run_hours_per_night`; a run whose cost is unknown is charged its full per-call cap. After `watch.max_consecutive_failures` failures in a row the watcher pauses itself. `watch.max_risk` defaults to Low, and Medium or High work still stops at the owner gate until you run `feature approve`.
+**Safety.** Every run gets an explicit `--allowedTools` allowlist from `watch.allowed_tools`; `--dangerously-skip-permissions` is never used. The watcher refuses to start (exit 2) unless `.claude/settings.json` registers the `guard-check` PreToolUse hook. The prompt carries only the inbox id, never the requirement text. Spend is capped by `budget.daily_usd_soft_cap` and `budget.max_run_hours_per_night`; a run whose cost is unknown is charged its full per-call cap. After `watch.max_consecutive_failures` failures in a row the watcher pauses itself. `watch.max_risk` defaults to Low, and Medium or High work still stops at the owner gate until you run `feature approve`.
 
 **Known limits**
 - Budget reached before a feature starts: the item stays `queued` and the UI shows no note (posting `needs_info` would take it off the queue). The reason is in `watch-inbox --status`.
@@ -392,7 +406,7 @@ launchd, `~/Library/LaunchAgents/com.agentkit.watch-inbox.plist`:
 </dict></plist>
 ```
 
-systemd user unit, `~/.config/systemd/user/watch-inbox.service`:
+systemd user unit, `~/.config/systemd/user/watch-inbox.service` (create `~/.agentkit/env` with the two `AGENTKIT_*` variables, `chmod 600`, never in git; or drop the `EnvironmentFile` line if you do not need it):
 ```
 [Unit]
 Description=AgentKit inbox watcher

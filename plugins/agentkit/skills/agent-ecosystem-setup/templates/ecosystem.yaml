@@ -104,13 +104,17 @@ budget:
 #   max_risk: Low                # Low | Medium | High; Medium/High work still stops at the owner gate
 #   max_consecutive_failures: 3  # then the watcher pauses itself
 #   max_calls_per_feature: 20
-#   allowed_tools:               # REQUIRED (empty fails the self-check); owner reviews. Passed to `claude -p --allowedTools`
+#   allowed_tools:               # REQUIRED (empty fails the self-check). A starting point: review it. Least privilege: no push, reset, clean, checkout, curl
 #     - "Bash(scripts/agents/feature:*)"
-#     - "Bash(scripts/agents/gate:*)"
-#     - "Bash(git:*)"
+#     - "Bash(git add:*)"
+#     - "Bash(git commit:*)"
+#     - "Bash(git status:*)"
+#     - "Bash(git diff:*)"
+#     - "Bash(git log:*)"
 #     - "Read"
 #     - "Edit"
 #     - "Write"
+#     # add your test command from commands.test, e.g. - "Bash(pytest:*)"
 
 models:                        # tiers per role; concrete model ids are config (see token-management.md)
   tiers:

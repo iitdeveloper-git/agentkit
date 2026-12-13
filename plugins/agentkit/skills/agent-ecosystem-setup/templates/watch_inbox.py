@@ -145,7 +145,7 @@ def self_check(root: Path, claude_bin: str, allowed_tools: tuple) -> list[str]:
     if not allowed_tools:
         problems.append("watch.allowed_tools is empty: set the allowlist in ecosystem.yaml")
     if not _has_guard_hook(root):
-        problems.append(".claude/settings.json must register a PreToolUse hook running guard-check")
+        problems.append(".claude/settings.json has no PreToolUse hook running scripts/agents/guard-check: run the agent-ecosystem-setup skill to wire it")
     if not (shutil.which(claude_bin) or (Path(claude_bin).is_file() and os.access(claude_bin, os.X_OK))):
         problems.append(f"claude binary not found or not executable: {claude_bin}")
     if not (root / "scripts" / "agents" / "feature").is_file():

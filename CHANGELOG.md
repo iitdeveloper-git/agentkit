@@ -2,6 +2,7 @@
 
 ## v1.4.0 — 2026-12-13
 - **Unattended inbox watcher (`scripts/agents/watch-inbox`, `templates/watch_*.py`):** polls the Console inbox and drives queued requirements through `/feature` with `claude -p`, resumes a feature when its `needs_info` is answered. Off by default (`watch.enabled: false`); `--dry-run` first. Safety: explicit `watch.allowed_tools` allowlist (never `--dangerously-skip-permissions`), startup self-check for the `guard-check` hook, `.agentkit/PAUSE` kill switch, daily spend and run-hour caps, self-pause after repeated failures, `--status` and `--resume`. Medium and High work still stops at the owner gate. Exit codes 0, 1, 2, 3, 4, 64.
+- **Prerequisite:** the watcher needs the full AgentKit setup (the `agent-ecosystem-setup` skill phase that wires the `guard-check` PreToolUse hook in `.claude/settings.json`). `scaffold.sh` alone does not, so `watch-inbox` exits 2 with the reason; `watch-inbox --status` or `--dry-run --once` show the self-check result.
 - **Setup:** installs `watch_state.py`, `watch_runner.py`, `watch_inbox.py` and the `watch-inbox` command, and adds a commented `watch:` block to the `ecosystem.yaml` template. Existing repos: `scaffold.sh --upgrade`, then copy the `watch:` block by hand.
 - Known limits are in the README ("Run it unattended").
 

@@ -440,6 +440,57 @@ class WatchFakesTests(unittest.TestCase):
         self.assertEqual(outs[3].returncode, 99)
         self.assertEqual([c[-1] for c in wf.fake_claude_calls(d)], ["x0", "x1", "x2", "x3"])
 
+    def _post_status(self, con, inbox_id: str, body: dict) -> int:
+        import urllib.error
+        import urllib.request
+
+        req = urllib.request.Request(
+            f"{con.url}/api/v1/inbox/{inbox_id}/status", data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"}, method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status
+        except urllib.error.HTTPError as exc:
+            return exc.code
+
+    def test_fake_console_lists_newest_first(self) -> None:
+        with wf.FakeConsole() as con, con.patch_env():
+            for i in "abc":
+                con.queue(i, f"req {i}")
+            items = ci.list_inbox("queued")
+            self.assertEqual([i["inbox_id"] for i in items], ["c", "b", "a"])
+            oldest = sorted(items, key=lambda i: i["created_at"])[0]
+            self.assertEqual(oldest["inbox_id"], "a")
+            for key in ("repo_id", "claimed_by", "claimed_at", "priority", "created_by", "updated_at"):
+                self.assertIn(key, items[0])
+            self.assertEqual(ci.claim_item("a")["claimed_by"], "tok-dev")
+
+    def test_fake_console_status_needs_info_without_note_is_400(self) -> None:
+        with wf.FakeConsole() as con:
+            con.queue("i1", "x", status="in_progress")
+            self.assertEqual(self._post_status(con, "i1", {"status": "needs_info", "role": "agent", "note": "  "}), 400)
+            self.assertEqual(self._post_status(con, "i1", {"status": "rejected", "note": ""}), 400)
+            self.assertEqual(self._post_status(con, "i1", {"status": "rejected", "reason": "no"}), 200)
+            self.assertEqual(self._post_status(con, "i1", {"status": "needs_info", "note": "why?"}), 200)
+
+    def test_fake_console_status_invalid_value_is_400(self) -> None:
+        with wf.FakeConsole() as con:
+            con.queue("i1", "x", status="in_progress")
+            self.assertEqual(self._post_status(con, "i1", {"status": "bogus"}), 400)
+            self.assertEqual(con.statuses, [])
+
+    def test_fake_claude_sleep_denials_and_cwd(self) -> None:
+        d = self.root / "bin"
+        d.mkdir()
+        denial = {"tool_name": "Bash", "tool_input": {"command": "rm -rf /"}}
+        exe = wf.make_fake_claude(d, [{"sleep": 0.2, "denials": [denial]}])
+        t0 = time.monotonic()
+        out = subprocess.run([str(exe)], capture_output=True, text=True, cwd=self.root)
+        self.assertGreaterEqual(time.monotonic() - t0, 0.2)
+        self.assertEqual(json.loads(out.stdout)["permission_denials"], [denial])
+        self.assertEqual([Path(c).resolve() for c in wf.fake_claude_cwds(d)], [self.root.resolve()])
+
     def test_fake_claude_set_feature_effect_round_trips_through_feature_state(self) -> None:
         d = self.root / "bin"
         d.mkdir()

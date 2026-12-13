@@ -47,6 +47,12 @@ class FakeConsole:
                 "status": status,
                 "created_at": f"2026-12-13T00:00:{self._seq:06d}Z",
                 "status_note": "",
+                "repo_id": "fake-repo",
+                "claimed_by": "",
+                "claimed_at": "",
+                "priority": "normal",
+                "created_by": "ceo",
+                "updated_at": f"2026-12-13T00:00:{self._seq:06d}Z",
             }
 
     def reply(self, inbox_id: str, note: str) -> None:
@@ -112,7 +118,9 @@ class FakeConsole:
                     parts = [p for p in parsed.path.split("/") if p]
                     if method == "GET" and parts == ["api", "v1", "inbox"]:
                         want = urllib.parse.parse_qs(parsed.query).get("status", [""])[0]
+                        # Real Console orders newest first (created_at DESC); ties: later insertion first.
                         items = [dict(i) for i in outer.items.values() if not want or i["status"] == want]
+                        items.sort(key=lambda i: i["created_at"], reverse=True)
                         return self._send(200, {"repo_id": "fake-repo", "items": items})
                     if method == "POST" and len(parts) == 5 and parts[:3] == ["api", "v1", "inbox"]:
                         item = outer.items.get(urllib.parse.unquote(parts[3]))
@@ -122,14 +130,23 @@ class FakeConsole:
                             if item["status"] != "queued":
                                 return self._send(409, {"status": "error", "error": "not queued"})
                             item["status"] = "in_progress"
+                            item["claimed_by"] = "tok-dev"
+                            item["claimed_at"] = item["updated_at"] = "2026-12-13T01:00:00Z"
                             return self._send(200, {"status": "ok", "item": dict(item)})
                         if parts[4] == "status":
                             try:
                                 body = json.loads(raw or b"{}")
                             except ValueError:
                                 return self._send(400, {"status": "error"})
-                            item["status"] = body.get("status", item["status"])
-                            item["status_note"] = body.get("note", "")
+                            new = body.get("status")
+                            note = str(body.get("note") or body.get("reason") or "")
+                            if new not in ("queued", "in_progress", "needs_info", "rejected", "done"):
+                                return self._send(400, {"detail": f"invalid status {new!r}"})
+                            if new in ("rejected", "needs_info") and not note.strip():
+                                return self._send(400, {"detail": f"{new} requires a note"})
+                            item["status"] = new
+                            item["status_note"] = note
+                            item["updated_at"] = "2026-12-13T01:00:00Z"
                             outer.statuses.append((item["inbox_id"], item["status"], item["status_note"]))
                             return self._send(200, {"status": "ok", "item": dict(item)})
                     self._send(404, {"status": "error", "error": "no route"})
@@ -159,8 +176,9 @@ from pathlib import Path
 
 here = Path(__file__).resolve().parent
 scenario_path = here / "scenario.json"
+# Concurrent invocations are not supported (no file lock on scenario.json / calls.jsonl).
 with open(here / "calls.jsonl", "a", encoding="utf-8") as fh:
-    fh.write(json.dumps(sys.argv[1:]) + "\n")
+    fh.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd()}) + "\n")
 data = json.loads(scenario_path.read_text(encoding="utf-8"))
 steps = data["steps"]
 if not steps:
@@ -200,7 +218,7 @@ if step.get("garbage"):
     print("this is not json")
 else:
     out = {"type": "result", "is_error": bool(step.get("is_error", False)), "result": step.get("result", "done"),
-           "num_turns": 1, "permission_denials": []}
+           "num_turns": 1, "permission_denials": step.get("denials", [])}
     if step.get("cost") is not None:
         out["total_cost_usd"] = step["cost"]
     print(json.dumps(out))
@@ -219,6 +237,14 @@ def make_fake_claude(dir: Path, script: list[dict]) -> Path:
     return exe
 
 
-def fake_claude_calls(dir: Path) -> list[list[str]]:
+def _records(dir: Path) -> list[dict]:
     path = Path(dir) / "calls.jsonl"
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def fake_claude_calls(dir: Path) -> list[list[str]]:
+    return [r["argv"] for r in _records(dir)]
+
+
+def fake_claude_cwds(dir: Path) -> list[str]:
+    return [r["cwd"] for r in _records(dir)]

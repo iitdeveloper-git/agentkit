@@ -1681,18 +1681,22 @@ class WatchTelemetryTests(unittest.TestCase):
         path = self.repo / "logs" / "events.jsonl"
         return [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()] if path.exists() else []
 
-    def loop(self, iterations: int, now=None, on_action=None) -> None:
+    def loop(self, iterations: int, now=None, on_action=None, on_sleep=None, queue=False) -> None:
         import contextlib
         import io
         sleeps: list[float] = []
 
         def sleep(sec: float) -> None:
             sleeps.append(sec)
+            if on_sleep:
+                on_sleep(len(sleeps))
             if len(sleeps) >= iterations:
                 raise wi._Stop()
 
         with wf.FakeConsole() as con, con.patch_env(), contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
+            if queue:
+                con.queue("a1", "do it")
             wi.run_forever(self.repo, self.cfg, sleep=sleep, now=now or self.now, emit_fn=self.rec,
                            on_action=on_action or (lambda a: None))
 
@@ -1705,8 +1709,9 @@ class WatchTelemetryTests(unittest.TestCase):
         self.assertEqual(len(events), 1)
         ev = events[0]
         self.assertEqual((ev["event_type"], ev["agent"]), ("watch_run_finished", "watcher"))
-        self.assertEqual(ev["cost_usd"], 0.75)
+        self.assertIsNone(ev["cost_usd"])  # ruling (a): cost lives in the summary text only
         self.assertIn("calls=3", ev["summary"])
+        self.assertIn("cost=0.75", ev["summary"])
         self.assertNotIn("ZZZsecretvalue9999", json.dumps(ev))
         self.assertLessEqual(len(ev["summary"]), 200)
 
@@ -1719,13 +1724,26 @@ class WatchTelemetryTests(unittest.TestCase):
 
         logger = self.tmp / "log-event"
         logger.write_text("x")
-        with mock.patch.object(wi, "_FALLBACK_LOGGER", logger), mock.patch.object(wi.subprocess, "run", fake_run):
+        with mock.patch.object(wi, "_FALLBACK_LOGGER", logger), mock.patch.object(wi.subprocess, "run", fake_run), \
+                mock.patch.dict(os.environ):
+            os.environ.pop("AGENTKIT_DISABLE_BG", None)  # emit itself must set it
             wi.emit(self.tmp, "watch_paused", reason="boom token=ZZZsecretvalue9999 " + "x" * 400)
         cmd, kw = argvs[0]
         self.assertNotIn("ZZZsecretvalue9999", " ".join(cmd))
         self.assertLessEqual(len(cmd[cmd.index("--summary") + 1]), 200)
         self.assertEqual(kw["env"]["AGENT_ROLE"], "watcher")
+        self.assertEqual(kw["env"]["AGENTKIT_DISABLE_BG"], "1")  # no detached dashboard rebuild per event
         self.assertEqual(kw["timeout"], 2.0)
+
+    def test_emit_never_passes_cost_usd_flag(self) -> None:
+        argvs = []
+        logger = self.tmp / "log-event"
+        logger.write_text("x")
+        with mock.patch.object(wi, "_FALLBACK_LOGGER", logger), mock.patch.object(
+                wi.subprocess, "run", lambda cmd, **kw: argvs.append(cmd) or subprocess.CompletedProcess(cmd, 0)):
+            wi.emit(self.tmp, "watch_run_finished", cost_usd=1.5, ok=True)
+        self.assertNotIn("--cost-usd", argvs[0])
+        self.assertIn("cost=1.5", argvs[0][argvs[0].index("--summary") + 1])
 
     def test_emit_failure_never_raises(self) -> None:
         gone = self.tmp / "nope.py"
@@ -1756,12 +1774,17 @@ class WatchTelemetryTests(unittest.TestCase):
         self.assertEqual(times, 3)  # t=0, 300 (poll 4), 600 (poll 7), now() is also read once per poll
 
     def test_heartbeat_immediately_on_state_kind_change(self) -> None:
-        self.loop(2)
-        self.events.clear()
-        ws.record_failure(self.repo, "boom", self.T0, 60, 1)  # trips PAUSE
-        self.loop(1)
+        """ONE run_forever, clock moves < 300 s in total: idle, then a PAUSE appears mid-run."""
+        ticks = iter(range(100))
+
+        def make_pause(n: int) -> None:
+            if n == 2:
+                (self.repo / ".agentkit").mkdir(exist_ok=True)
+                (self.repo / ".agentkit" / "PAUSE").write_text("owner pause\n")
+
+        self.loop(5, now=lambda: self.T0 + next(ticks) * 10.0, on_sleep=make_pause)
         kinds = [f["state"] for t, f in self.events if t == "watch_heartbeat"]
-        self.assertEqual(kinds, ["paused"])
+        self.assertEqual(kinds, ["idle", "paused"])
 
     def test_pause_emits_watch_paused_with_reason(self) -> None:
         (self.repo / ".agentkit").mkdir(exist_ok=True)
@@ -1823,6 +1846,74 @@ class WatchTelemetryTests(unittest.TestCase):
             rc = wi.run_forever(self.repo, self.cfg, once=True, sleep=lambda s: None, now=self.now, emit_fn=boom,
                                 on_action=lambda a: None)
         self.assertEqual(rc, 0)
+
+    # -- review round: dedupe, error status, exceptions in emit_fn
+    def _raising(self, action: wi.Action) -> None:
+        raise RuntimeError("handler blew up")
+
+    def _once(self, on_action, cfg=None, emit_fn=None) -> int:
+        import contextlib
+        import io
+        with wf.FakeConsole() as con, con.patch_env(), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            con.queue("a1", "do it")
+            return wi.run_forever(self.repo, cfg or self.cfg, once=True, sleep=lambda s: None, now=self.now,
+                                  emit_fn=emit_fn or self.rec, on_action=on_action)
+
+    def test_on_action_failure_that_trips_pause_emits_watch_paused(self) -> None:
+        cfg = wi.WatchConfig(enabled=True, allowed_tools=self.TOOLS, max_consecutive_failures=1)
+        self.assertEqual(self._once(self._raising, cfg), 1)
+        paused = [f for t, f in self.events if t == "watch_paused"]
+        self.assertEqual(len(paused), 1)
+        self.assertIn("on_action start raised RuntimeError", paused[0]["reason"])
+
+    def test_trip_then_paused_poll_emits_watch_paused_once(self) -> None:
+        cfg = wi.WatchConfig(enabled=True, allowed_tools=self.TOOLS, max_consecutive_failures=1)
+        self.cfg = cfg
+        self.loop(3, on_action=self._raising, queue=True)
+        self.assertEqual(self.types().count("watch_paused"), 1)
+
+    def test_owner_created_pause_emits_once_and_restart_emits_again(self) -> None:
+        (self.repo / ".agentkit").mkdir(exist_ok=True)
+        (self.repo / ".agentkit" / "PAUSE").write_text("owner pause\n")
+        self.loop(3)
+        self.assertEqual(self.types().count("watch_paused"), 1)
+        self.loop(2)  # a fresh run_forever (restart) tells the Console again
+        self.assertEqual(self.types().count("watch_paused"), 2)
+
+    def test_drive_that_raises_emits_finished_with_status_error(self) -> None:
+        def runner(prompt, budget, timeout_s):
+            raise RuntimeError("runner exploded")
+
+        with self.assertRaises(RuntimeError):
+            wi.drive_feature(self.repo, self.cfg, runner, "go", now=self.now, inbox_id="a1", emit_fn=self.rec)
+        self.assertEqual(self.types(), ["watch_run_started", "watch_run_finished"])
+        self.assertEqual((self.events[1][1]["status"], self.events[1][1]["ok"]), ("error", False))
+
+    def test_keyboard_interrupt_from_emit_fn_propagates(self) -> None:
+        def stop(*a, **k):
+            raise KeyboardInterrupt()
+
+        with self.assertRaises(KeyboardInterrupt):
+            wi._safe_emit(stop, self.repo, "watch_started")
+
+    def test_emit_fn_failure_never_skips_record_failure_or_halt(self) -> None:
+        def boom(*a, **k):
+            raise RuntimeError("emit exploded")
+
+        cfg = wi.WatchConfig(enabled=True, allowed_tools=self.TOOLS, max_consecutive_failures=1)
+        fs.save_feature(self.repo, {"id": "FEAT-001", "request": "x", "created": "x", "inbox_id": "a1",
+                                    "status": "running", "stage": "intake", "results": {}, "claims": {},
+                                    "questions": [], "answers": [], "tasks": {}, "note": ""})
+        runner = lambda p, b, t: wr.RunResult(ok=False, cost_usd=0.0, error="exit 1")  # noqa: E731
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "x", status="in_progress")
+            self.assertEqual(wi.drive_feature(self.repo, cfg, runner, "go", now=self.now, inbox_id="a1",
+                                              emit_fn=boom), "failed")
+        st = ws.load(self.repo)
+        self.assertEqual(st["consecutive_failures"], 1)
+        self.assertIn("FEAT-001", st["halted"])
+        self.assertIsNotNone(ws.paused(self.repo))
 
 
 if __name__ == "__main__":

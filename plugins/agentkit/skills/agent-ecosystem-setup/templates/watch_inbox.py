@@ -246,10 +246,12 @@ _STATE_KIND = {"idle": "idle", "paused": "paused", "budget": "budget", "cooldown
 def _summary(event_type: str, fields: dict) -> str:
     parts = []
     for k, v in fields.items():
-        if v is None or k == "cost_usd":
+        if v is None:
             continue
         if isinstance(v, float):
             v = round(v, 4)
+        if k == "cost_usd":
+            k = "cost"
         parts.append(f"{k}={_clean_note(' '.join(str(v).split()), 120)}")
     return _clean_note(" ".join([event_type, *parts]), 200)
 
@@ -265,17 +267,21 @@ def emit(root: Path, event_type: str, **fields) -> None:
             return
         cmd = [sys.executable, str(logger), "--event-type", event_type, "--agent", "watcher",
                "--summary", _summary(event_type, fields)]
-        cost = fields.get("cost_usd")
-        if isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(cost) and cost >= 0:
-            cmd += ["--cost-usd", repr(float(cost))]
-        subprocess.run(cmd, cwd=root, env={**os.environ, "AGENT_ROLE": "watcher"}, stdin=subprocess.DEVNULL,
+        # No --cost-usd: a drive's cost may be a conservative charge (per-call cap), not a measurement; it goes in
+        # the summary text only, so Console cost totals are never inflated or double counted.
+        subprocess.run(cmd, cwd=root, env={**os.environ, "AGENT_ROLE": "watcher", "AGENTKIT_DISABLE_BG": "1"}, stdin=subprocess.DEVNULL,
                        capture_output=True, timeout=_EMIT_TIMEOUT_S)
     except Exception:
         pass
 
 
+_LAST_PAUSED: list = [None]  # reason of the last watch_paused emitted in this process (dedupe)
+
+
 def _safe_emit(emit_fn, root: Path, event_type: str, **fields) -> None:
     """Never raises (an injected emit_fn included); KeyboardInterrupt/SystemExit still propagate."""
+    if event_type == "watch_paused":
+        _LAST_PAUSED[0] = fields.get("reason")
     try:
         (emit_fn or emit)(root, event_type, **fields)
     except Exception:
@@ -297,6 +303,7 @@ def run_forever(root: Path, cfg: WatchConfig, *, once: bool = False, sleep=time.
     attempt = 0
     last: tuple | None = None
     hb_kind, hb_t = None, 0.0
+    _LAST_PAUSED[0] = None
     _safe_emit(emit_fn, root, "watch_started", poll_seconds=cfg.poll_seconds)
 
     def beat(kind: str, t: float, today: str) -> None:
@@ -328,7 +335,7 @@ def run_forever(root: Path, cfg: WatchConfig, *, once: bool = False, sleep=time.
                 attempt += 1
                 print(f"watch-inbox: error ({type(exc).__name__}): {_safe_str(exc)[:300]}; retry {attempt}", file=sys.stderr, flush=True)
             else:
-                if action.kind == "paused" and hb_kind != "paused":
+                if action.kind == "paused" and hb_kind != "paused" and _clean_note(action.reason, MAX_REASON) != _LAST_PAUSED[0]:
                     _safe_emit(emit_fn, root, "watch_paused", reason=_clean_note(action.reason, MAX_REASON))
                 beat(_STATE_KIND.get(action.kind, "running"), t, today)
                 if action.kind in _ACT:
@@ -627,6 +634,7 @@ def _drive(root: Path, cfg: WatchConfig, runner: Runner, first_prompt: str, *, n
         result = runner(prompt, budget, remaining)
         calls += 1
         _charge(root, result, budget, today)
+        # NOTE: an unknown cost is charged as the full per-call cap: a conservative charge, not a measured cost
         tally["calls"], tally["cost"] = calls, tally["cost"] + (result.cost_usd if result.cost_known else budget)
         if not result.ok:
             return _fail(root, cfg, now, inbox_id, feature_id, result.error, emit_fn)

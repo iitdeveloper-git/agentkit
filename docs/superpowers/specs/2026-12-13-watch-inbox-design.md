@@ -1,6 +1,6 @@
 # Watch-inbox: start `/feature` automatically from the Console inbox
 
-Status: **draft v2, needs owner approval** (v2: single-instance lock, pre-feature failures, guard-check under headless; owner decided: Low-risk only in v1, heartbeat/auto-requeue stays v1.1) · Date: 2026-12-13 · Defaults below are my calls unless marked "owner".
+Status: **draft v3, needs owner approval** (v2: single-instance lock, pre-feature failures, guard-check under headless; owner decided: Low-risk only in v1, heartbeat/auto-requeue stays v1.1) · Date: 2026-12-13 · Defaults below are my calls unless marked "owner".
 
 ## Why
 Today a CEO requirement typed in the Console waits until someone opens an AI session and runs `feature new --from-inbox`. The owner wants the Console to feel like a control plane: submit or reply in the UI, and the repo's team picks it up. The cost of waiting must stay near zero, and the human keeps the final say.
@@ -27,6 +27,15 @@ Today a CEO requirement typed in the Console waits until someone opens an AI ses
 - A loop that keeps spending after repeated failures.
 - Two runs on the same item, or an item stuck `in_progress` forever.
 
+## Spike results (2026-12-13, Claude Code 2.1.346, throwaway repo, haiku, ~$0.01)
+Verified, so the design relies on them:
+- A project `PreToolUse` hook **fires under `claude -p`** and its exit-2 block holds (`git push origin main` was refused).
+- It **also fires for subagents** started by the Agent tool (hook log showed `agent=general-purpose`); a push attempted by a subagent was blocked.
+- `--allowedTools "Bash(echo:*)"` is enforced headless: an unlisted command is **denied, not run**, and the JSON output lists it in `permission_denials` (the watcher can log these).
+- `--output-format json` returns `total_cost_usd`, `num_turns`, `is_error`, `terminal_reason` per call.
+- This CLI has **no `--max-turns`**; it has `--max-budget-usd` (per-call cost cap). `--bare` **skips hooks** and must never be used by the watcher.
+- Headless needs `< /dev/null` (or real stdin) or it waits ~3 s for piped input.
+
 ## Design
 
 **Where it runs (my default):** on the developer machine or a dedicated box that has the repo, `~/.agentkit/credentials` and the Claude CLI. Foreground process; a launchd/systemd unit is documented, not shipped. A sleeping laptop simply pauses polling; nothing is lost because items stay queued in the Console.
@@ -43,6 +52,14 @@ Today a CEO requirement typed in the Console waits until someone opens an AI ses
 
 **Risk ceiling:** `watch.max_risk` (default `Low`). The existing autonomy gate already holds Medium/High for the owner; the watcher adds nothing that bypasses it. Owner-only commands keep failing without a terminal, which is the intended guard.
 
+**Finishing a feature takes many calls.** One `claude -p` call is bounded by its context and `--max-budget-usd`, not by "the feature". The watcher therefore runs a **continuation loop** per feature:
+1. Call `claude -p` (first call: start from the inbox id; later calls: `feature next --resume`).
+2. After each call read the local feature status (`feature status --json`) and the call's JSON result.
+3. Status `running` → call again; `waiting-ceo` → stop and go back to polling for a reply; `done`, `ended` or `stopped` → stop.
+Caps: at most `watch.max_calls_per_feature` calls (default 20), and no more than `max_run_hours_per_night` wall time. A call that makes no progress (same feature state and no new commits or results) twice in a row counts as a failure.
+
+**Spend tracking and the budget.** Every call is run with `--output-format json --max-budget-usd <remaining>`, where `<remaining>` = `budget.daily_usd_soft_cap` minus today's total. The watcher adds each call's `total_cost_usd` to `.agentkit/watch-state.json` (keyed by UTC date) and refuses to start a call when the day's total reaches the cap. A call that hits its `--max-budget-usd` ends as a failure and the item goes to `needs_info`. The cap is a soft cap because spend is only known after each call; the per-call limit bounds the overshoot to one call.
+
 **Failure handling:** the watcher counts failures itself, independent of any local feature. A run that exits non-zero or times out:
 - *after* `feature new --from-inbox` created a feature: reported as `needs_info` ("stopped: …") by the existing reporter;
 - *before* a feature exists (crash while starting, claim not made): the item stays `queued`; the watcher records the failure in `.agentkit/watch-state.json` and backs off so the same item is not retried in a tight loop;
@@ -57,6 +74,7 @@ watch:
   poll_seconds: 30
   max_risk: Low
   max_consecutive_failures: 3
+  max_calls_per_feature: 20
   allowed_tools: []   # filled by setup; owner reviews
 ```
 
@@ -80,6 +98,11 @@ Stale claims: an item claimed by a watcher that crashed stays `in_progress`. v1 
 ## Left to the builder
 Exact allowlist strings per OS, the `--resume` mechanics after a reply, log format, test seams (fake Console + fake `claude`).
 
+## Known limits
+- The risk ceiling only stops merges: the product manager classifies risk *inside* the run, so a High request still costs a PM and architect call before it waits for the owner.
+- The lock file lives in the main checkout (found with `git rev-parse --git-common-dir`), so worktrees share it; two machines each have their own lock and rely on the Console's atomic claim.
+- Requeueing in the UI an item that already has a local feature: the watcher looks up a local feature by inbox id first and resumes it instead of starting a second one.
+
 ## Acceptance (owner can verify)
 1. Idle for an hour: no `claude` process, no cost entries.
 2. Queue an item: a run starts within ~60 s, status moves `in_progress` → `done`/`needs_info`/`rejected` in the UI.
@@ -90,3 +113,5 @@ Exact allowlist strings per OS, the `--resume` mechanics after a reply, log form
 7. Under the watcher's `claude -p`, a command `guard-check` forbids (e.g. a push to `main`) is blocked, same as in an interactive session.
 8. Starting a second watcher in the same repo exits immediately with "already running".
 9. Killing `claude -p` before the feature exists still counts toward the 3-failure pause and never spins in a tight loop.
+10. A feature that needs more than one `claude -p` call finishes through the continuation loop, and stops at `max_calls_per_feature` if it never converges.
+11. With `daily_usd_soft_cap` set low, the watcher stops starting calls once `watch-state.json` shows the day's spend at the cap, and the UI item says why.

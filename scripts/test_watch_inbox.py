@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -16,6 +18,7 @@ sys.path.insert(0, str(TEMPLATES))
 
 import watch_state as ws  # noqa: E402
 import watch_inbox as wi  # noqa: E402
+import watch_runner as wr  # noqa: E402
 from feature_config import ConfigError  # noqa: E402
 
 
@@ -196,6 +199,120 @@ class WatchConfigTests(unittest.TestCase):
             self._write(f"budget:\n  daily_usd_soft_cap: {bad}\n")
             with self.subTest(bad=bad), self.assertRaises(ConfigError):
                 wi.load_watch_config(self.root)
+
+
+FAKE_CLAUDE = """#!/usr/bin/env python3
+import json, os, sys, time
+mode = sys.argv[1] if len(sys.argv) > 1 else "ok"
+if mode == "ok":
+    print(json.dumps({"is_error": False, "result": "done", "total_cost_usd": 0.25, "num_turns": 3,
+        "permission_denials": [
+            {"tool_name": "Bash", "tool_input": {"command": "rm -rf /"}},
+            {"tool_name": "Write", "tool_input": {"file_path": "/etc/x"}}]}))
+elif mode == "error":
+    print(json.dumps({"is_error": True, "result": "boom", "total_cost_usd": 0.5, "permission_denials": []}))
+elif mode == "garbage":
+    print("this is not json")
+elif mode == "exit3":
+    print(json.dumps({"is_error": False, "result": "x", "total_cost_usd": 0.1}))
+    sys.exit(3)
+elif mode == "sleep":
+    open(sys.argv[2], "w").write(str(os.getpid()))
+    time.sleep(60)
+"""
+
+
+def make_fake_claude(directory: Path) -> str:
+    path = directory / "fake_claude.py"
+    path.write_text(FAKE_CLAUDE)
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return str(path)
+
+
+class WatchRunnerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        self.fake = make_fake_claude(self.dir)
+
+    def test_build_command_has_json_budget_and_allowlist_and_never_skip_or_bare(self) -> None:
+        cmd = wr.build_command("claude", "hello", ["Read", "Bash(git status:*)"], 2.5)
+        self.assertEqual(cmd[:3], ["claude", "-p", "hello"])
+        self.assertEqual(cmd[cmd.index("--output-format") + 1], "json")
+        self.assertEqual(cmd[cmd.index("--max-budget-usd") + 1], "2.5")
+        i = cmd.index("--allowedTools")
+        self.assertEqual(cmd[i + 1:i + 3], ["Read", "Bash(git status:*)"])
+        for bad in ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--bare", "--max-turns"):
+            self.assertNotIn(bad, cmd)
+        for bad in (0, -1, float("nan"), float("inf")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                wr.build_command("claude", "hello", ["Read"], bad)
+
+    def test_hostile_inbox_ids_rejected(self) -> None:
+        for bad in ("", "a b", "a;b", 'a"b', "a'b", "a" * 65, "abc\n", "$(x)", "a/b"):
+            with self.subTest(bad=bad):
+                self.assertFalse(wr.valid_inbox_id(bad))
+                with self.assertRaises(ValueError):
+                    wr.START_PROMPT(bad)
+                with self.assertRaises(ValueError):
+                    wr.RESUME_PROMPT(bad)
+        self.assertTrue(wr.valid_inbox_id("a" * 64))
+        self.assertTrue(wr.valid_inbox_id("Ab_c-9"))
+
+    def test_prompt_contains_only_the_id(self) -> None:
+        a = wr.START_PROMPT("inb-1")
+        b = wr.START_PROMPT("inb-2")
+        self.assertEqual(a.replace("inb-1", "X"), b.replace("inb-2", "X"))
+        self.assertIn("inb-1", a)
+        self.assertIn(".claude/commands/feature.md", a)
+        self.assertIn("scripts/agents/feature new --from-inbox inb-1", a)
+        c = wr.RESUME_PROMPT("FEAT-1")
+        d = wr.RESUME_PROMPT("FEAT-2")
+        self.assertEqual(c.replace("FEAT-1", "X"), d.replace("FEAT-2", "X"))
+        self.assertIn("scripts/agents/feature status", c)
+        self.assertIn("scripts/agents/feature next --resume", c)
+
+    def test_run_parses_cost_and_denials(self) -> None:
+        r = wr.run_claude([self.fake, "ok"], self.dir, 20)
+        self.assertTrue(r.ok)
+        self.assertEqual(r.cost_usd, 0.25)
+        self.assertFalse(r.is_error)
+        self.assertFalse(r.timed_out)
+        self.assertEqual(r.text, "done")
+        self.assertEqual(r.denials, ["Bash: rm -rf /", "Write: /etc/x"])
+        e = wr.run_claude([self.fake, "error"], self.dir, 20)
+        self.assertFalse(e.ok)
+        self.assertTrue(e.is_error)
+        self.assertEqual(e.cost_usd, 0.5)
+        self.assertTrue(e.error)
+
+    def test_missing_binary_is_failure_not_crash(self) -> None:
+        r = wr.run_claude([str(self.dir / "nope-claude")], self.dir, 5)
+        self.assertFalse(r.ok)
+        self.assertTrue(r.error)
+        self.assertFalse(r.timed_out)
+
+    def test_timeout_kills_process_and_reports(self) -> None:
+        pidfile = self.dir / "pid"
+        r = wr.run_claude([self.fake, "sleep", str(pidfile)], self.dir, 1.5)
+        self.assertFalse(r.ok)
+        self.assertTrue(r.timed_out)
+        self.assertTrue(r.error)
+        pid = int(pidfile.read_text())
+        try:
+            os.kill(pid, 9)  # safety net: only our own fake, only if it survived
+            self.fail("fake claude survived the timeout")
+        except ProcessLookupError:
+            pass
+
+    def test_non_json_output_is_failure(self) -> None:
+        r = wr.run_claude([self.fake, "garbage"], self.dir, 20)
+        self.assertFalse(r.ok)
+        self.assertTrue(r.error)
+        r = wr.run_claude([self.fake, "exit3"], self.dir, 20)
+        self.assertFalse(r.ok)
+        self.assertTrue(r.error)
 
 
 if __name__ == "__main__":

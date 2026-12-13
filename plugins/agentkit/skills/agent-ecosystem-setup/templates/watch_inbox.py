@@ -40,9 +40,6 @@ import watch_runner
 import watch_state
 from feature_config import ConfigError, parse_yaml_subset
 
-RISKS = ("Low", "Medium", "High")
-
-
 @dataclass(frozen=True)
 class WatchConfig:
     enabled: bool = False
@@ -105,13 +102,11 @@ def load_watch_config(root: Path) -> WatchConfig:
         return WatchConfig()
     data = parse_yaml_subset(path.read_text(encoding="utf-8"))
     w, b, d = _block(data, "watch"), _block(data, "budget"), WatchConfig()
-    risk = w.get("max_risk", d.max_risk)
-    if risk not in RISKS:
-        raise ConfigError(f"watch.max_risk must be one of {RISKS}, got {risk!r}")
+    risk = w.get("max_risk", d.max_risk)  # tolerated, not enforced (I4): see MAX_RISK_WARNING
     return WatchConfig(
         enabled=_bool("enabled", w["enabled"]) if "enabled" in w else d.enabled,
         poll_seconds=_int("watch.poll_seconds", w["poll_seconds"], 5) if "poll_seconds" in w else d.poll_seconds,
-        max_risk=risk,
+        max_risk=str(risk),
         max_consecutive_failures=_int("watch.max_consecutive_failures", w["max_consecutive_failures"], 1) if "max_consecutive_failures" in w else d.max_consecutive_failures,
         max_calls_per_feature=_int("watch.max_calls_per_feature", w["max_calls_per_feature"], 1) if "max_calls_per_feature" in w else d.max_calls_per_feature,
         allowed_tools=_tools(w["allowed_tools"]) if "allowed_tools" in w else d.allowed_tools,
@@ -924,10 +919,22 @@ def budget_warnings(root: Path) -> list[str]:
     return out
 
 
+MAX_RISK_WARNING = "watch.max_risk is not enforced in v1 (Medium/High work always stops at the owner gate)"
+
+
+def _sets_max_risk(root: Path) -> bool:
+    try:
+        w = parse_yaml_subset((Path(root) / "ecosystem.yaml").read_text(encoding="utf-8")).get("watch")
+        return isinstance(w, dict) and "max_risk" in w
+    except Exception:
+        return False
+
+
 def _load_cfg(root: Path) -> WatchConfig:
-    """Raises ConfigError (or OSError/UnicodeDecodeError) for a bad ecosystem.yaml; warns about ignored budget keys."""
+    """Raises ConfigError (or OSError/UnicodeDecodeError) for a bad ecosystem.yaml; warns about ignored budget keys
+    and the unenforced watch.max_risk."""
     cfg = load_watch_config(root)
-    for w in budget_warnings(root):
+    for w in budget_warnings(root) + ([MAX_RISK_WARNING] if _sets_max_risk(root) else []):
         print(f"warning: {w}", file=sys.stderr, flush=True)
     return cfg
 

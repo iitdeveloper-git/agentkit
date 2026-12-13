@@ -320,9 +320,20 @@ class WatchConfigTests(unittest.TestCase):
             self._watch("poll_seconds: 4")
         self.assertEqual(self._watch("poll_seconds: 5").poll_seconds, 5)
 
-    def test_bad_max_risk_rejected(self) -> None:
-        with self.assertRaises(ConfigError):
-            self._watch("max_risk: Extreme")
+    def test_max_risk_is_not_enforced_and_only_warns(self) -> None:
+        # I4 (final review): changed on purpose. max_risk was parsed but never used; it is tolerated (any value)
+        # and _load_cfg prints a warning instead of presenting it as a safety setting.
+        self._watch("max_risk: Extreme")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            wi._load_cfg(self.root)
+        self.assertIn("watch.max_risk is not enforced in v1 (Medium/High work always stops at the owner gate)",
+                      err.getvalue())
+        self._watch("enabled: false")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            wi._load_cfg(self.root)
+        self.assertNotIn("max_risk", err.getvalue())
 
     def test_string_enabled_and_bool_int_rejected(self) -> None:
         for body in ("enabled: yes", "poll_seconds: true", "max_consecutive_failures: 0",

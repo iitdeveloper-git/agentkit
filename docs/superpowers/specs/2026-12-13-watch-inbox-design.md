@@ -50,7 +50,7 @@ Verified, so the design relies on them:
 
 **Starting a run:** `claude -p` with a fixed prompt that contains only the **inbox id**, never the requirement text. The `/feature` flow fetches the text itself and already treats it as the CEO's request that the product manager may reject. Permissions come from an explicit `--allowedTools` allowlist kept as narrow as possible: `Bash(scripts/agents/feature:*)`, `Bash(scripts/agents/gate:*)`, the project's own test and lint commands, and `git` only inside `.worktrees/`. `--dangerously-skip-permissions` is never used. **Startup self-check:** before the first run the watcher refuses to start unless the repo's `.claude/settings.json` registers the `guard-check` PreToolUse hook, and acceptance test 7 proves the hook still fires under `claude -p` (a blocked command must stay blocked headless). Hard timeout per run from `max_run_hours_per_night`.
 
-**Risk ceiling:** `watch.max_risk` (default `Low`). The existing autonomy gate already holds Medium/High for the owner; the watcher adds nothing that bypasses it. Owner-only commands keep failing without a terminal, which is the intended guard.
+**Risk ceiling:** the existing autonomy gate already holds Medium/High for the owner; the watcher adds nothing that bypasses it. (An earlier draft had a `watch.max_risk` setting; it was never enforced, so v1 drops it from the config. A config that still sets it gets a stderr warning: "watch.max_risk is not enforced in v1 (Medium/High work always stops at the owner gate)".) Owner-only commands keep failing without a terminal, which is the intended guard.
 
 **Finishing a feature takes many calls.** One `claude -p` call is bounded by its context and `--max-budget-usd`, not by "the feature". The watcher therefore runs a **continuation loop** per feature:
 1. Call `claude -p` (first call: start from the inbox id; later calls: `feature next --resume`).
@@ -72,7 +72,6 @@ In every case the failure counter increments; after `max_task_fails` consecutive
 watch:
   enabled: false
   poll_seconds: 30
-  max_risk: Low
   max_consecutive_failures: 3
   max_calls_per_feature: 20
   allowed_tools: []   # filled by setup; owner reviews

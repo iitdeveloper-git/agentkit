@@ -388,11 +388,85 @@ def prune_old_rows(conn: sqlite3.Connection, retention_days: int = 14, remote_co
     return cur.rowcount or 0
 
 
+def _repo_id_from_cwd() -> str:
+    eco = Path.cwd() / "ecosystem.yaml"
+    if eco.exists():
+        try:
+            in_tel = False
+            in_proj = False
+            tel_id = ""
+            proj_name = ""
+            for raw in eco.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = raw.strip()
+                if not s or s.startswith("#"):
+                    continue
+                if not raw.startswith((" ", "\t")) and s.endswith(":"):
+                    sec = s[:-1].strip()
+                    in_tel = sec == "telemetry"
+                    in_proj = sec == "project"
+                    continue
+                if ":" in s:
+                    k, v = s.split(":", 1)
+                    k = k.strip()
+                    v = v.split("#", 1)[0].strip().strip("\"'")
+                    if in_tel and k == "repo_id" and v:
+                        tel_id = v
+                    elif in_proj and k == "name" and v:
+                        proj_name = v
+            if tel_id:
+                return tel_id
+            if proj_name:
+                return proj_name
+        except OSError:
+            pass
+    return Path.cwd().name
+
+
+DEFAULT_CONSOLE_URL = "https://agentkit.iitdeveloper.com"
+
+
+def resolve_console_credentials(repo_hint: str = "") -> tuple[str, str]:
+    url = os.environ.get("AGENTKIT_CONSOLE_URL", "").strip().rstrip("/")
+    token = os.environ.get("AGENTKIT_INGEST_TOKEN", "").strip()
+    if url and token:
+        return url, token
+    if token and not url:
+        return "", token
+    creds_env = os.environ.get("AGENTKIT_CREDENTIALS_FILE", "").strip()
+    creds_path = Path(creds_env) if creds_env else (Path.home() / ".agentkit" / "credentials")
+    if creds_path.exists():
+        try:
+            data = json.loads(creds_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                if not url:
+                    url = str(data.get("console_url", "")).strip().rstrip("/")
+                if not token:
+                    tokens = data.get("tokens")
+                    if isinstance(tokens, dict):
+                        candidates = [c for c in (repo_hint, _repo_id_from_cwd(), Path.cwd().name) if c]
+                        for key in candidates:
+                            entry = tokens.get(key)
+                            if isinstance(entry, str) and entry.strip():
+                                token = entry.strip()
+                                break
+                            if isinstance(entry, dict):
+                                t = str(entry.get("token", "")).strip()
+                                if t:
+                                    token = t
+                                    break
+                if token and not url:
+                    url = DEFAULT_CONSOLE_URL
+        except (OSError, json.JSONDecodeError):
+            pass
+    return url, token
+
+
 def reconcile_jsonl(events_file: Path, db_path: Path, retention_days: int = 14, default_repo: str = "app") -> int:
     if not events_file.exists():
         return 0
     cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).isoformat()
-    remote_configured = bool(os.environ.get("AGENTKIT_CONSOLE_URL") and os.environ.get("AGENTKIT_INGEST_TOKEN"))
+    url, token = resolve_console_credentials(default_repo)
+    remote_configured = bool(url and token)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     inserted = 0
     with open_wal_db(db_path) as conn:
@@ -474,8 +548,7 @@ def flush_outbox(
 ) -> int:
     if not db_path.exists():
         return 0
-    url = os.environ.get("AGENTKIT_CONSOLE_URL", "").rstrip("/")
-    token = os.environ.get("AGENTKIT_INGEST_TOKEN", "")
+    url, token = resolve_console_credentials()
     remote_ok = bool(url and token and is_safe_console_url(url))
     try:
         lock_file.parent.mkdir(parents=True, exist_ok=True)

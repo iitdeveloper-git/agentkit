@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -512,6 +514,7 @@ class WatchFakesTests(unittest.TestCase):
 
 class WatchDecisionTests(unittest.TestCase):
     TODAY = "2026-12-13"
+    TOOLS = ("Bash(scripts/agents/feature:*)",)
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -544,15 +547,15 @@ class WatchDecisionTests(unittest.TestCase):
 
     def test_self_check_flags_missing_guard_hook(self) -> None:
         repo = self._repo()
-        problems = wi.self_check(repo, "/nonexistent/claude-bin")
+        problems = wi.self_check(repo, "/nonexistent/claude-bin", self.TOOLS)
         self.assertEqual(len(problems), 3)
         self.assertTrue(any("guard-check" in p for p in problems))
         self.assertTrue(any("claude" in p for p in problems))
         self.assertTrue(any("scripts/agents/feature" in p for p in problems))
         self._settings(repo, {"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "echo hi"}]}]}})
-        self.assertTrue(any("guard-check" in p for p in wi.self_check(repo, self._exe())))
+        self.assertTrue(any("guard-check" in p for p in wi.self_check(repo, self._exe(), self.TOOLS)))
         (repo / ".claude" / "settings.json").write_text("{not json", encoding="utf-8")
-        self.assertTrue(any("guard-check" in p for p in wi.self_check(repo, self._exe())))
+        self.assertTrue(any("guard-check" in p for p in wi.self_check(repo, self._exe(), self.TOOLS)))
 
     def test_self_check_passes_with_hook_binary_and_feature_script(self) -> None:
         repo = self._repo()
@@ -560,7 +563,16 @@ class WatchDecisionTests(unittest.TestCase):
             {"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 scripts/guard-check.py"}]}]}})
         (repo / "scripts" / "agents").mkdir(parents=True)
         (repo / "scripts" / "agents" / "feature").write_text("#!/bin/sh\n")
-        self.assertEqual(wi.self_check(repo, self._exe()), [])
+        self.assertEqual(wi.self_check(repo, self._exe(), self.TOOLS), [])
+
+    def test_self_check_flags_empty_allowed_tools(self) -> None:
+        repo = self._repo()
+        self._settings(repo, {"hooks": {"PreToolUse": [
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 scripts/guard-check.py"}]}]}})
+        (repo / "scripts" / "agents").mkdir(parents=True)
+        (repo / "scripts" / "agents" / "feature").write_text("#!/bin/sh\n")
+        self.assertEqual(wi.self_check(repo, self._exe(), ()),
+                         ["watch.allowed_tools is empty: set the allowlist in ecosystem.yaml"])
 
     def test_paused_beats_everything(self) -> None:
         repo = self._repo()
@@ -674,7 +686,7 @@ class WatchDecisionTests(unittest.TestCase):
     def _hook_problems(self, hooks: object) -> list[str]:
         repo = self._repo() if not (self.tmp / "repo").exists() else self.tmp / "repo"
         self._settings(repo, {"hooks": hooks})
-        return [p for p in wi.self_check(repo, self._exe()) if "guard-check" in p]
+        return [p for p in wi.self_check(repo, self._exe(), self.TOOLS) if "guard-check" in p]
 
     def _pre(self, **entry: object) -> dict:
         return {"PreToolUse": [{**entry, "hooks": [{"type": "command", "command": "guard-check"}]}]}
@@ -698,7 +710,7 @@ class WatchDecisionTests(unittest.TestCase):
     def test_self_check_feature_script_must_be_file(self) -> None:
         repo = self._repo()
         (repo / "scripts" / "agents" / "feature").mkdir(parents=True)
-        self.assertTrue(any("scripts/agents/feature" in p for p in wi.self_check(repo, self._exe())))
+        self.assertTrue(any("scripts/agents/feature" in p for p in wi.self_check(repo, self._exe(), self.TOOLS)))
 
     def test_running_feature_without_inbox_id_is_never_resumed_or_started(self) -> None:
         repo = self._repo()
@@ -1483,10 +1495,26 @@ class WatchDriveTests(unittest.TestCase):
         self.assertIn("claude exited 1", st["halted"]["FEAT-001"])
         self.assertEqual(a.kind, "idle")  # also blocks starting b2 (one run at a time)
         self.assertTrue(a.reason.startswith("FEAT-001 halted by watch-inbox ("))
-        self.assertIn("owner: watch-inbox --resume or feature retry", a.reason)
+        self.assertIn("owner: run 'watch-inbox --resume'", a.reason)
+        self.assertNotIn("feature retry", a.reason)
         self.assertEqual(con.items["b2"]["status"], "queued")
         feat = fs.load_feature(self.repo, "FEAT-001")
         self.assertEqual((feat["status"], feat["stage"], feat["posted"]), ("running", "intake", "needs_info"))
+
+    def test_halted_reason_names_the_resume_flag_main_really_accepts(self) -> None:
+        import re
+        self._set_feature(self._engine_state("FEAT-001", "a1"))
+        ws.halt(self.repo, "FEAT-001", "boom")
+        a = wi.next_action(self.repo, self.cfg, self.now(), self.today)
+        self.assertEqual(a.reason, "FEAT-001 halted by watch-inbox (boom); owner: run 'watch-inbox --resume'")
+        flags = re.findall(r"watch-inbox (--[a-z-]+)", a.reason)
+        self.assertEqual(flags, ["--resume"])
+        self.assertTrue(wi.build_parser().parse_args(flags).resume)
+        import contextlib
+        import io
+        with contextlib.chdir(self.repo), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(wi.main(flags), 0)
+        self.assertEqual(ws.load(self.repo)["halted"], {})
 
     def test_unhalt_all_resumes_and_console_gets_in_progress_again(self) -> None:
         self._set_feature(self._engine_state("FEAT-001", "a1"))
@@ -1928,6 +1956,296 @@ class WatchTelemetryTests(unittest.TestCase):
         self.assertEqual(st["consecutive_failures"], 1)
         self.assertIn("FEAT-001", st["halted"])
         self.assertIsNotNone(ws.paused(self.repo))
+
+
+class WatchCliTests(unittest.TestCase):
+    """Task 9: the watch-inbox CLI, run as a real process (`python3 watch_inbox.py ...`) for real exit codes."""
+
+    TOOL = "Bash(scripts/agents/feature:*)"
+    DISABLED_LINE = ("watch.enabled is false: running in dry-run; set watch.enabled: true in ecosystem.yaml "
+                     "to run for real")
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name).resolve()
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        for args in (["init", "-q"], ["config", "user.name", "T"], ["config", "user.email", "t@example.com"],
+                     ["commit", "-q", "--allow-empty", "-m", "init"]):
+            subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
+        (self.tmp / "home").mkdir()
+        self.fake = self.tmp / "fakebin"
+        self.fake.mkdir()
+        wf.make_fake_claude(self.fake, [])
+
+    # -- helpers
+    def _ready(self, enabled: bool = True, tools: bool = True, extra: str = "", hook: bool = True) -> None:
+        lines = ["watch:", f"  enabled: {'true' if enabled else 'false'}"]
+        if tools:
+            lines += ["  allowed_tools:", f"    - {self.TOOL}"]
+        (self.repo / "ecosystem.yaml").write_text("\n".join(lines) + "\n" + extra, encoding="utf-8")
+        if hook:
+            (self.repo / ".claude").mkdir(exist_ok=True)
+            (self.repo / ".claude" / "settings.json").write_text(json.dumps({"hooks": {"PreToolUse": [
+                {"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 scripts/guard-check.py"}]}]}}))
+        (self.repo / "scripts" / "agents").mkdir(parents=True, exist_ok=True)
+        (self.repo / "scripts" / "agents" / "feature").write_text("#!/bin/sh\n")
+
+    def _env(self, con: "wf.FakeConsole | None" = None) -> dict:
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTKIT_", "AGENT_"))}
+        env.update({"HOME": str(self.tmp / "home"), "AGENTKIT_CLAUDE_BIN": str(self.fake / "claude"),
+                    "PYTHONDONTWRITEBYTECODE": "1"})
+        if con is not None:
+            env.update(con.env())
+        return env
+
+    def _cli(self, *args: str, con=None, cwd: Path | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-B", str(TEMPLATES / "watch_inbox.py"), *args], cwd=cwd or self.repo,
+                              env=self._env(con), capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                              timeout=120)
+
+    def _no_traceback(self, res: subprocess.CompletedProcess) -> None:
+        self.assertNotIn("Traceback", res.stderr + res.stdout)
+
+    def _claude_calls(self) -> list:
+        return wf.fake_claude_calls(self.fake)
+
+    def _today(self) -> str:
+        return time.strftime("%Y-%m-%d", time.gmtime())
+
+    # -- dry-run
+    def test_dry_run_prints_would_start_and_never_calls_claude(self) -> None:
+        self._ready(enabled=True)
+        fd = ws.acquire_lock(self.repo)  # dry-run never takes the lock, so a held lock must not stop it
+        self.addCleanup(os.close, fd)
+        with wf.FakeConsole() as con:
+            con.queue("a1", "build it")
+            res = self._cli("--dry-run", "--once", con=con)
+        self._no_traceback(res)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("would start feature for a1", res.stdout)
+        self.assertNotIn(self.DISABLED_LINE, res.stdout + res.stderr)
+        self.assertEqual(self._claude_calls(), [])
+        self.assertEqual(con.items["a1"]["status"], "queued")
+        self.assertEqual(con.statuses, [])
+        self.assertTrue(all(m == "GET" for m, _ in con.calls), con.calls)
+        self.assertFalse((self.repo / ".agentkit" / "watch-state.json").exists())
+
+    def test_dry_run_prints_would_resume_and_would_answer(self) -> None:
+        self._ready(enabled=True)
+        st = {"id": "FEAT-001", "request": "x", "created": "x", "status": "running", "stage": "intake",
+              "results": {}, "claims": {}, "questions": [], "answers": [], "tasks": {}, "note": "", "inbox_id": "a1",
+              "posted": "in_progress"}
+        fs.save_feature(self.repo, st)
+        with wf.FakeConsole() as con:
+            con.queue("a1", "build it", status="in_progress")
+            res = self._cli("--dry-run", "--once", con=con)
+            self.assertIn("would resume FEAT-001", res.stdout)
+            st["status"] = "waiting-ceo"
+            fs.save_feature(self.repo, st)
+            con.reply("a1", "use blue")
+            res2 = self._cli("--dry-run", "--once", con=con)
+        self.assertEqual((res.returncode, res2.returncode), (0, 0), res.stderr + res2.stderr)
+        self.assertIn("would answer FEAT-001", res2.stdout)
+        self.assertEqual(fs.load_feature(self.repo, "FEAT-001")["answers"], [])  # dry-run applied nothing
+        self.assertEqual(self._claude_calls(), [])
+        self.assertEqual(con.statuses, [])
+
+    def test_disabled_config_forces_dry_run(self) -> None:
+        self._ready(enabled=False)
+        with wf.FakeConsole() as con:
+            con.queue("a1", "build it")
+            res = self._cli("--once", con=con)
+        self._no_traceback(res)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(self.DISABLED_LINE, res.stdout)
+        self.assertIn("would start feature for a1", res.stdout)
+        self.assertEqual(self._claude_calls(), [])
+        self.assertEqual(con.items["a1"]["status"], "queued")
+        self.assertEqual(con.statuses, [])
+        self.assertFalse((self.repo / ".agentkit" / "watch-inbox.lock").exists())  # no lock taken either
+
+    # -- status / resume
+    def test_status_shows_pause_and_spend(self) -> None:
+        self._ready(enabled=False, extra="budget:\n  daily_usd_soft_cap: 7.5\n")
+        res = self._cli("--status")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("not paused", res.stdout)
+        ws.add_spend(self.repo, 1.25, self._today())
+        ws.record_failure(self.repo, "claude exited 1", 1.0, 0, 5)
+        ws.halt(self.repo, "FEAT-001", "no progress in two calls in a row")
+        ws.agentkit_dir(self.repo).joinpath("PAUSE").write_text("manual stop\n", encoding="utf-8")
+        fd = ws.acquire_lock(self.repo)  # --status never takes the lock
+        self.addCleanup(os.close, fd)
+        res = self._cli("--status")
+        self._no_traceback(res)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = res.stdout
+        self.assertIn("paused: manual stop", out)
+        self.assertIn("spend today (UTC): $1.25 of $7.50", out)
+        self.assertIn("consecutive failures: 1", out)
+        self.assertIn("last error: claude exited 1", out)
+        self.assertIn("FEAT-001: no progress in two calls in a row", out)
+        self.assertIn("enabled: false", out)
+
+    def test_status_on_corrupt_state_exits_4_without_traceback(self) -> None:
+        self._ready()
+        ws.agentkit_dir(self.repo).mkdir(parents=True, exist_ok=True)
+        (ws.agentkit_dir(self.repo) / ws.STATE_NAME).write_text("{not json", encoding="utf-8")
+        res = self._cli("--status")
+        self._no_traceback(res)
+        self.assertEqual(res.returncode, 4)
+        self.assertIn("state corrupt:", res.stdout + res.stderr)
+        self.assertEqual((ws.agentkit_dir(self.repo) / ws.STATE_NAME).read_text(), "{not json")
+
+    def test_resume_clears_pause_failures_and_halted_and_status_reflects_it(self) -> None:
+        self._ready()
+        ws.add_spend(self.repo, 2.0, self._today())
+        for i in range(3):
+            ws.record_failure(self.repo, f"boom {i}", 9e9, 300, 3)
+        ws.halt(self.repo, "FEAT-002", "boom")
+        self.assertIsNotNone(ws.paused(self.repo))
+        res = self._cli("--resume")
+        self._no_traceback(res)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("cleared PAUSE (boom 2)", res.stdout)
+        self.assertIn("cleared 3 consecutive failures", res.stdout)
+        self.assertIn("cleared halt on FEAT-002", res.stdout)
+        st = ws.load(self.repo)
+        self.assertIsNone(ws.paused(self.repo))
+        self.assertEqual((st["consecutive_failures"], st["cooldown_until"], st["last_error"], st["halted"]),
+                         (0, 0.0, "", {}))
+        self.assertEqual(st["spend_usd"], 2.0)  # spend is never reset by --resume
+        out = self._cli("--status").stdout
+        self.assertIn("not paused", out)
+        self.assertIn("consecutive failures: 0", out)
+        self.assertIn("halted features: none", out)
+        res = self._cli("--resume")
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("nothing to clear", res.stdout)
+
+    def test_resume_on_corrupt_state_exits_4_and_keeps_file(self) -> None:
+        self._ready()
+        ws.agentkit_dir(self.repo).mkdir(parents=True, exist_ok=True)
+        (ws.agentkit_dir(self.repo) / ws.STATE_NAME).write_text("[]", encoding="utf-8")
+        res = self._cli("--resume")
+        self._no_traceback(res)
+        self.assertEqual(res.returncode, 4)
+        self.assertEqual((ws.agentkit_dir(self.repo) / ws.STATE_NAME).read_text(), "[]")
+
+    # -- exit codes
+    def test_exit_codes_for_lock_selfcheck_config(self) -> None:
+        with wf.FakeConsole() as con:
+            con.queue("a1", "build it")
+            # 4: bad ecosystem.yaml
+            self._ready(extra="")
+            (self.repo / "ecosystem.yaml").write_text("watch:\n  enabled: yes\n", encoding="utf-8")
+            res = self._cli("--once", con=con)
+            self._no_traceback(res)
+            self.assertEqual(res.returncode, 4, res.stderr)
+            self.assertIn("watch.enabled", res.stderr)
+            # 2: self-check failed (no guard hook, empty allowlist), each problem printed
+            (self.repo / ".claude" / "settings.json").unlink()
+            self._ready(tools=False, hook=False)
+            res = self._cli("--once", con=con)
+            self._no_traceback(res)
+            self.assertEqual(res.returncode, 2, res.stderr)
+            self.assertIn("guard-check", res.stderr)
+            self.assertIn("watch.allowed_tools is empty", res.stderr)
+            # 3: another process holds the lock (a real second acquire)
+            self._ready()
+            fd = ws.acquire_lock(self.repo)
+            try:
+                res = self._cli("--once", con=con)
+            finally:
+                os.close(fd)
+            self._no_traceback(res)
+            self.assertEqual(res.returncode, 3, res.stderr)
+            self.assertIn("already running", res.stderr)
+        self.assertEqual(con.calls, [])  # no Console call before the lock / self-check / config gates
+        self.assertEqual(self._claude_calls(), [])
+
+    def test_selfcheck_failure_exits_2_and_launches_nothing(self) -> None:
+        self._ready(hook=False)
+        with wf.FakeConsole() as con:
+            con.queue("a1", "build it")
+            res = self._cli("--once", con=con)
+        self.assertEqual(res.returncode, 2, res.stderr)
+        self.assertIn("self-check failed", res.stderr)
+        self.assertEqual(con.calls, [])
+        self.assertEqual(self._claude_calls(), [])
+        self.assertFalse((self.repo / ".agentkit" / "watch-inbox.lock").exists())
+
+    def test_not_a_git_repo_exits_4(self) -> None:
+        plain = self.tmp / "plain"
+        plain.mkdir()
+        for args in (["--once"], ["--status"], ["--resume"], ["--dry-run", "--once"]):
+            with self.subTest(args=args):
+                res = self._cli(*args, cwd=plain)
+                self._no_traceback(res)
+                self.assertEqual(res.returncode, 4)
+                self.assertIn("not inside a git repository", res.stderr)
+
+    def test_ctrl_c_during_startup_exits_0(self) -> None:
+        self._ready()
+        with contextlib.chdir(self.repo), mock.patch.object(wi, "self_check", side_effect=KeyboardInterrupt), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(wi.main(["--once"]), 0)
+
+    def test_misindented_budget_key_warns_on_stderr(self) -> None:
+        self._ready(enabled=False, extra="budget:\n   daily_usd_soft_cap: 2\n")
+        res = self._cli("--status")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("warning: budget.daily_usd_soft_cap", res.stderr)
+        self.assertIn("$10.00", res.stdout)  # the default cap is what applies
+        self._ready(enabled=False, extra="budget:\n  daily_usd_soft_cap: 2\n")
+        res = self._cli("--status")
+        self.assertNotIn("warning", res.stderr)
+
+    # -- live
+    def test_live_once_processes_one_item_end_to_end_through_main(self) -> None:
+        self._ready(enabled=True)
+        wf.make_fake_claude(self.fake, [
+            {"cost": 0.2, "effects": [{"set_feature": {"id": "FEAT-001", "inbox_id": "a1", "status": "running"}}]},
+            {"cost": 0.3, "effects": [{"set_feature": {"id": "FEAT-001", "status": "done"}}]},
+        ])
+        with wf.FakeConsole() as con:
+            con.queue("a1", "build it")
+            res = self._cli("--once", con=con)
+        self._no_traceback(res)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual([s[:2] for s in con.statuses], [("a1", "in_progress"), ("a1", "done")])
+        argv = self._claude_calls()
+        self.assertEqual(len(argv), 2)
+        for a in argv:
+            self.assertNotIn("--dangerously-skip-permissions", a)
+            self.assertNotIn("--bare", a)
+            self.assertEqual(a[a.index("--allowedTools") + 1:], [self.TOOL])
+        self.assertEqual(wf.fake_claude_cwds(self.fake), [str(self.repo)] * 2)
+        st = ws.load(self.repo)
+        self.assertAlmostEqual(st["spend_usd"], 0.5)
+        self.assertEqual(st["consecutive_failures"], 0)
+
+    # -- feature status --json
+    def test_feature_status_json_is_valid_json_list(self) -> None:
+        def run(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run([sys.executable, "-B", str(TEMPLATES / "feature.py"), "status", *args],
+                                  cwd=self.repo, env=self._env(), capture_output=True, text=True,
+                                  stdin=subprocess.DEVNULL, timeout=60)
+
+        res = run("--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout), [])
+        fs.create_feature(self.repo, "make the logo blue", inbox_id="a1")
+        res = run("--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        self.assertIsInstance(data, list)
+        self.assertEqual([(f["id"], f["inbox_id"], f["status"]) for f in data], [("FEAT-001", "a1", "running")])
+        human = run()
+        self.assertEqual(human.returncode, 0, human.stderr)
+        self.assertTrue(human.stdout.startswith("FEAT-001  running"), human.stdout)
 
 
 if __name__ == "__main__":

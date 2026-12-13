@@ -3,10 +3,15 @@
 # ruff: noqa
 # flake8: noqa
 # fmt: off
-"""Watch-inbox poller: config section (stdlib only, fails closed on any malformed value)."""
+"""watch-inbox: poll the Console inbox and drive features with `claude -p` (stdlib only, fails closed).
+
+Usage: watch-inbox [--once] [--dry-run] | --status | --resume
+Exit codes: 0 ok, 1 an --once iteration errored, 2 self-check failed, 3 already running, 4 config/state error.
+"""
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
@@ -20,6 +25,8 @@ from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
+
+sys.dont_write_bytecode = True  # never leave __pycache__ in the user's project
 
 import console_inbox
 import feature_inbox
@@ -129,10 +136,12 @@ def _has_guard_hook(root: Path) -> bool:
         return False
 
 
-def self_check(root: Path, claude_bin: str) -> list[str]:
+def self_check(root: Path, claude_bin: str, allowed_tools: tuple) -> list[str]:
     """Startup problems that make unattended runs unsafe. Empty list = ok."""
     root = Path(root)
     problems = []
+    if not allowed_tools:
+        problems.append("watch.allowed_tools is empty: set the allowlist in ecosystem.yaml")
     if not _has_guard_hook(root):
         problems.append(".claude/settings.json must register a PreToolUse hook running guard-check")
     if not (shutil.which(claude_bin) or (Path(claude_bin).is_file() and os.access(claude_bin, os.X_OK))):
@@ -182,8 +191,7 @@ def next_action(root: Path, cfg: WatchConfig, now: float, today: str) -> Action:
     for f in owned:  # nothing resumable: say why; these still block `start` (one run at a time)
         fid = str(f["id"])
         if fid in halted:
-            return Action("idle", reason=f"{fid} halted by watch-inbox ({halted[fid]}); "
-                                         "owner: watch-inbox --resume or feature retry")
+            return Action("idle", reason=f"{fid} halted by watch-inbox ({halted[fid]}); owner: run 'watch-inbox --resume'")
         return Action("idle", reason=f"{fid} waits for owner approval: run 'feature approve <task>'")
     if running:
         return Action("idle", reason=f"interactive feature {running[0]['id']} is running")
@@ -409,13 +417,17 @@ def claude_runner(root: Path, cfg: WatchConfig) -> Runner:
     Binary from $AGENTKIT_CLAUDE_BIN (default "claude"). Empty allowlist raises before any call."""
     _require_tools(cfg)
     main = feature_state.main_root(Path(root))
-    claude_bin = os.environ.get("AGENTKIT_CLAUDE_BIN") or "claude"
+    claude_bin = _claude_bin()
     tools = list(cfg.allowed_tools)
 
     def run(prompt: str, budget_usd: float, timeout_s: float) -> watch_runner.RunResult:
         return watch_runner.run_claude(watch_runner.build_command(claude_bin, prompt, tools, budget_usd), main, timeout_s)
 
     return run
+
+
+def _claude_bin() -> str:
+    return os.environ.get("AGENTKIT_CLAUDE_BIN") or "claude"
 
 
 def _clean_note(text: str, limit: int) -> str:
@@ -690,3 +702,190 @@ def make_handler(root: Path, cfg: WatchConfig, runner: Runner | None = None, *,
             raise ValueError(f"unknown action {action.kind!r}")
 
     return handle
+
+
+# ---------------------------------------------------------------- CLI (Task 9)
+
+EXIT_SELF_CHECK, EXIT_RUNNING, EXIT_CONFIG = 2, 3, 4
+DISABLED_LINE = ("watch.enabled is false: running in dry-run; set watch.enabled: true in ecosystem.yaml "
+                 "to run for real")
+_BUDGET_KEY = re.compile(r"(\s*)(budget|daily_usd_soft_cap|max_run_hours_per_night)\s*:")
+
+
+def _err(msg: str) -> None:
+    print(f"watch-inbox: {msg}", file=sys.stderr, flush=True)
+
+
+def budget_warnings(root: Path) -> list[str]:
+    """Budget keys the shared YAML parser silently ignored because of their indentation. Never raises."""
+    try:
+        text = (Path(root) / "ecosystem.yaml").read_text(encoding="utf-8")
+        budget = parse_yaml_subset(text).get("budget")
+    except Exception:
+        return []
+    budget = budget if isinstance(budget, dict) else {}
+    out: list[str] = []
+    for line in text.splitlines():
+        m = _BUDGET_KEY.match(line)
+        if not m:
+            continue
+        indent, key = len(m.group(1)), m.group(2)
+        if key == "budget" and indent:
+            w = "budget: is indented; it must start at column 0 or its values are ignored"
+        elif key != "budget" and key not in budget:
+            w = f"budget.{key} was not read (indent it exactly 2 spaces under budget:); the default applies"
+        else:
+            continue
+        if w not in out:
+            out.append(w)
+    return out
+
+
+def _load_cfg(root: Path) -> WatchConfig:
+    """Raises ConfigError (or OSError/UnicodeDecodeError) for a bad ecosystem.yaml; warns about ignored budget keys."""
+    cfg = load_watch_config(root)
+    for w in budget_warnings(root):
+        print(f"warning: {w}", file=sys.stderr, flush=True)
+    return cfg
+
+
+def cmd_status(root: Path) -> int:
+    """Read-only: never takes the lock, never writes. 4 on a corrupt state file or a bad ecosystem.yaml."""
+    rc, cap, enabled = 0, "unknown", "unknown"
+    try:
+        cfg = _load_cfg(root)
+        cap, enabled = f"${cfg.daily_usd_soft_cap:.2f}", str(cfg.enabled).lower()
+    except (ConfigError, OSError, UnicodeDecodeError) as exc:
+        rc = EXIT_CONFIG
+        print(f"config error: {exc}")
+    print(f"enabled: {enabled}")
+    try:
+        reason = watch_state.paused(root)
+    except Exception as exc:  # unreadable PAUSE counts as paused (fail closed), as in next_action
+        reason = f"cannot read PAUSE file ({exc})"
+    print(f"paused: {reason}" if reason is not None else "not paused")
+    try:
+        st = watch_state.load(root)
+    except watch_state.StateCorrupt as exc:
+        print(f"state corrupt: {exc}")
+        return EXIT_CONFIG
+    t = time.time()
+    spend = st["spend_usd"] if st["date"] == _utc_day(t) else 0.0
+    print(f"spend today (UTC): ${spend:.2f} of {cap}")
+    print(f"consecutive failures: {st['consecutive_failures']}")
+    until = st["cooldown_until"]
+    if not math.isfinite(until) or until > t:
+        print(f"cooling down until {until if not math.isfinite(until) else datetime.fromtimestamp(until, timezone.utc).isoformat(timespec='seconds')}")
+    if st["last_error"]:
+        print(f"last error: {st['last_error']}")
+    print("halted features:" + ("" if st["halted"] else " none"))
+    for fid, why in sorted(st["halted"].items()):
+        print(f"  {fid}: {why}")
+    return rc
+
+
+def cmd_resume(root: Path) -> int:
+    """Owner command (Ruling 12): clear PAUSE, the failure counter, cooldown and every halted feature.
+
+    Never resets the spend counter; a corrupt state file is left alone (StateCorrupt -> exit 4)."""
+    st = watch_state.load(root)
+    pause = watch_state.agentkit_dir(root) / watch_state.PAUSE_NAME
+    reason = watch_state.paused(root) if (pause.exists() or pause.is_symlink()) else None
+    cleared = []
+    if reason is not None:
+        cleared.append(f"cleared PAUSE ({reason})")
+    if st["consecutive_failures"]:
+        cleared.append(f"cleared {st['consecutive_failures']} consecutive failures")
+    if st["cooldown_until"] > time.time() or not math.isfinite(st["cooldown_until"]):
+        cleared.append("cleared cooldown")
+    cleared += [f"cleared halt on {fid} ({why})" for fid, why in sorted(st["halted"].items())]
+    st.update(consecutive_failures=0, cooldown_until=0.0, last_error="", halted={})
+    watch_state.save(root, st)
+    if reason is not None:  # last: if removing PAUSE fails, the watcher stays paused (fail closed)
+        pause.unlink()
+    for line in cleared or ["nothing to clear"]:
+        print(line)
+    return 0
+
+
+def _dry_run_printer() -> Callable[[Action], None]:
+    """on_action for dry-run: prints what a live run would do; never posts, never launches claude."""
+    last = [""]
+
+    def show(a: Action) -> None:
+        line = {"start": f"would start feature for {a.inbox_id}", "resume": f"would resume {a.feature_id}",
+                "answer": f"would answer {a.feature_id}"}.get(a.kind, f"would mark {a.inbox_id} needs_info ({a.reason})")
+        if line != last[0]:
+            last[0] = line
+            print(line, flush=True)
+
+    return show
+
+
+def _no_emit(*_a, **_k) -> None:
+    pass
+
+
+def cmd_watch(root: Path, cfg: WatchConfig, once: bool, dry_run: bool) -> int:
+    """Live only with watch.enabled and no --dry-run: self-check (2) -> lock (3) -> loop. Dry-run takes no lock."""
+    if dry_run or not cfg.enabled:
+        if not dry_run:
+            print(DISABLED_LINE, flush=True)
+        for p in self_check(root, _claude_bin(), cfg.allowed_tools):
+            print(f"warning: a live run would refuse to start: {p}", file=sys.stderr, flush=True)
+        return run_forever(root, cfg, once=once, on_action=_dry_run_printer(), emit_fn=_no_emit)
+    problems = self_check(root, _claude_bin(), cfg.allowed_tools)
+    if problems:
+        _err("self-check failed; not starting:")
+        for p in problems:
+            print(f"  - {p}", file=sys.stderr, flush=True)
+        return EXIT_SELF_CHECK
+    fd = watch_state.acquire_lock(root)  # AlreadyRunning -> 3, before any Console call
+    try:
+        rc = run_forever(root, cfg, once=once, on_action=make_handler(root, cfg, claude_runner(root, cfg)))
+    finally:
+        os.close(fd)
+    if rc == 2:  # run_forever: a failure could not be recorded; state is the problem, not the self-check
+        _err("stopped: a failure could not be recorded in .agentkit/watch-state.json")
+        return EXIT_CONFIG
+    return rc
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="watch-inbox", description="Run queued Console inbox items with claude -p.")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--status", action="store_true", help="print pause, spend, failures and halted features")
+    mode.add_argument("--resume", action="store_true",
+                      help="owner: clear PAUSE, the failure counter, cooldown and halted features")
+    p.add_argument("--once", action="store_true", help="one poll, then exit")
+    p.add_argument("--dry-run", action="store_true", help="print what would run; spend nothing")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        root = feature_state.main_root(Path.cwd())
+        if args.resume:
+            return cmd_resume(root)
+        if args.status:
+            return cmd_status(root)
+        return cmd_watch(root, _load_cfg(root), args.once, args.dry_run)
+    except KeyboardInterrupt:
+        return 0
+    except watch_state.AlreadyRunning as exc:
+        _err(str(exc))
+        return EXIT_RUNNING
+    except watch_state.StateCorrupt as exc:
+        _err(f"state corrupt: {exc}")
+        return EXIT_CONFIG
+    except feature_state.StateError as exc:
+        _err(f"{exc}: run watch-inbox from inside the project's git checkout")
+        return EXIT_CONFIG
+    except (ConfigError, OSError, UnicodeDecodeError) as exc:
+        _err(f"config error: {exc}")
+        return EXIT_CONFIG
+
+
+if __name__ == "__main__":
+    sys.exit(main())

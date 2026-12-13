@@ -75,6 +75,9 @@ def cmd_new(root: Path, args: argparse.Namespace) -> None:
 
 
 def cmd_status(root: Path, args: argparse.Namespace) -> None:
+    if getattr(args, "json", False):
+        print(json.dumps(fs.all_features(root)))
+        return
     for state in fs.all_features(root):
         print(f"{state['id']}  {state['status']:<12} {state['stage']:<9} {state['request'][:70]}")
         if state["note"]:
@@ -128,7 +131,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--from-inbox", nargs="?", const="", default=None, metavar="ID",
                    help="claim a Console inbox requirement (the oldest queued, or ID) instead of typing one")
     p.set_defaults(func=cmd_new)
-    sub.add_parser("status", help="list features and tasks").set_defaults(func=cmd_status)
+    p = sub.add_parser("status", help="list features and tasks")
+    p.add_argument("--json", action="store_true", help="print every feature's state as one JSON list")
+    p.set_defaults(func=cmd_status)
     p = sub.add_parser("next", help="print and claim every job that is ready")
     p.add_argument("--resume", action="store_true", help="take over jobs of a session that stopped")
     p.set_defaults(func=cmd_next)

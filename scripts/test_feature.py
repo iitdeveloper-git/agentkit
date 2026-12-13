@@ -977,6 +977,35 @@ class Scaffold(Repo):
         self.assertEqual(res_cmd.returncode, 1)
         self.assertEqual(res_local.returncode, 0)
 
+    def test_scaffold_installs_watch_inbox(self) -> None:
+        project = self.project()
+        self.scaffold(project)
+        agents = project / "scripts" / "agents"
+        for name in ("watch_state.py", "watch_runner.py", "watch_inbox.py"):
+            self.assertTrue((agents / name).is_file(), name)
+        self.assertTrue(os.access(agents / "watch-inbox", os.X_OK))
+        self.assertEqual((project / ".gitignore").read_text().splitlines().count(".agentkit/"), 1)
+        self.scaffold_again(project)
+        self.assertEqual((project / ".gitignore").read_text().splitlines().count(".agentkit/"), 1)
+        res = subprocess.run([str(agents / "watch-inbox"), "--status"], cwd=project, env=self.env,
+                             capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+
+    def scaffold_again(self, project: Path) -> None:
+        subprocess.run(["bash", str(SKILL / "scripts" / "scaffold.sh"), "--upgrade"], cwd=project, env=self.env,
+                       check=True, capture_output=True, text=True)
+
+    def test_scaffold_upgrade_installs_watch_inbox(self) -> None:
+        project = self.project()
+        self.git("init", "-q", "-b", "main", cwd=project)
+        (project / "scripts" / "agents").mkdir(parents=True)
+        (project / "scripts" / "agents" / "feature").write_text("old")
+        self.scaffold_again(project)
+        self.assertTrue(os.access(project / "scripts" / "agents" / "watch-inbox", os.X_OK))
+        self.assertTrue((project / "scripts" / "agents" / "watch_state.py").is_file())
+        self.assertIn(".agentkit/", (project / ".gitignore").read_text().splitlines())
+
     def test_scaffold_upgrade_updates_engine_and_old_ecosystem_yaml(self) -> None:
         project = self.project()
         self.git("init", "-q", "-b", "main", cwd=project)

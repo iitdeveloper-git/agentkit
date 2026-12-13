@@ -91,10 +91,26 @@ autonomy:
   max_retries_per_task: 3
 
 budget:
-  daily_usd_soft_cap: 10
-  max_run_hours_per_night: 3
+  daily_usd_soft_cap: 10       # also the unattended watcher's daily spend cap (watch-inbox stops at it)
+  max_run_hours_per_night: 3   # also the watcher's per-run hour limit
   outlier_factor: 3            # flag tasks using > 3x the median tokens for their size
   max_debate_rounds: 2
+
+# Unattended inbox watcher (`scripts/agents/watch-inbox`). Off unless you uncomment and set enabled: true.
+# Run `watch-inbox --dry-run --once` first. Spend caps are budget.daily_usd_soft_cap and budget.max_run_hours_per_night above.
+# watch:
+#   enabled: false
+#   poll_seconds: 30             # minimum 5
+#   max_risk: Low                # Low | Medium | High; Medium/High work still stops at the owner gate
+#   max_consecutive_failures: 3  # then the watcher pauses itself
+#   max_calls_per_feature: 20
+#   allowed_tools:               # REQUIRED (empty fails the self-check); owner reviews. Passed to `claude -p --allowedTools`
+#     - "Bash(scripts/agents/feature:*)"
+#     - "Bash(scripts/agents/gate:*)"
+#     - "Bash(git:*)"
+#     - "Read"
+#     - "Edit"
+#     - "Write"
 
 models:                        # tiers per role; concrete model ids are config (see token-management.md)
   tiers:

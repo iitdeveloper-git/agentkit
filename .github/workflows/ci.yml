@@ -58,3 +58,5 @@ jobs:
         run: pip install ruff==0.16.7
       - name: Run feature engine tests
         run: python3 -B -m unittest -v scripts/test_feature.py
+      - name: Run watch-inbox tests
+        run: python3 -B -m unittest -v scripts/test_watch_inbox.py

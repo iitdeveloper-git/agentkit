@@ -333,6 +333,83 @@ Open-source reusable GitHub Actions for CI, security scans, Docker builds, rollb
 
 ---
 
+## 🌙 Run it unattended
+
+`scripts/agents/watch-inbox` polls the Console inbox and drives queued requirements through `/feature` with headless `claude -p` runs, so you do not need a session open. It is off by default and costs nothing while the inbox is idle. It only works on a project that has the engine installed (`scaffold.sh`, or `scaffold.sh --upgrade` for an older repo).
+
+**Turn it on safely**
+
+1. Dry run first. It prints what it would start and spends nothing:
+   ```
+   scripts/agents/watch-inbox --dry-run --once
+   ```
+2. Review `watch.allowed_tools` in `ecosystem.yaml` (a commented `watch:` block ships with the template; an empty list fails the startup check), then set `watch.enabled: true`.
+3. Start it: `scripts/agents/watch-inbox` (or `--once` for a single poll).
+
+**Control it**
+
+| Command | What it does |
+|---|---|
+| `watch-inbox --status` | Read-only: pause, spend today, failure count, halted features |
+| `watch-inbox --resume` | Owner: clears PAUSE, the failure counter, cooldown and halted features (cannot be combined with other flags) |
+| `touch .agentkit/PAUSE` | Kill switch: nothing new starts; `rm .agentkit/PAUSE` resumes |
+
+**Exit codes**
+
+| Code | Meaning |
+|---|---|
+| 0 | ok (also Ctrl-C) |
+| 1 | an `--once` poll errored (for example the Console was unreachable) |
+| 2 | startup self-check failed (each problem printed; nothing launched) |
+| 3 | already running (single-instance lock held) |
+| 4 | config or state error: bad `ecosystem.yaml`, not a git repo, corrupt or busy `watch-state.json`, or a failure that could not be recorded |
+| 64 | usage error |
+
+**Safety.** Every run gets an explicit `--allowedTools` allowlist from `watch.allowed_tools`; `--dangerously-skip-permissions` is never used. The watcher refuses to start unless `.claude/settings.json` registers the `guard-check` PreToolUse hook. The prompt carries only the inbox id, never the requirement text. Spend is capped by `budget.daily_usd_soft_cap` and `budget.max_run_hours_per_night`; a run whose cost is unknown is charged its full per-call cap. After `watch.max_consecutive_failures` failures in a row the watcher pauses itself. `watch.max_risk` defaults to Low, and Medium or High work still stops at the owner gate until you run `feature approve`.
+
+**Known limits**
+- Budget reached before a feature starts: the item stays `queued` and the UI shows no note (posting `needs_info` would take it off the queue). The reason is in `watch-inbox --status`.
+- One watcher per repo. Two machines on one inbox may misattribute an item's status.
+- The risk ceiling only stops merges: the product manager classifies risk inside the run, so a High request still costs a PM and architect call before it waits for you.
+- A watcher failure halts that feature until `watch-inbox --resume`.
+
+**Run it as a service** (examples only; setup installs nothing). Replace `/path/to/project`.
+
+launchd, `~/Library/LaunchAgents/com.agentkit.watch-inbox.plist`:
+```
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.agentkit.watch-inbox</string>
+  <key>ProgramArguments</key><array><string>/path/to/project/scripts/agents/watch-inbox</string></array>
+  <key>WorkingDirectory</key><string>/path/to/project</string>
+  <key>EnvironmentVariables</key><dict>
+    <key>AGENTKIT_CONSOLE_URL</key><string>https://console.example.com</string>
+    <key>AGENTKIT_INGEST_TOKEN</key><string>set-this-outside-git</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+</dict></plist>
+```
+
+systemd user unit, `~/.config/systemd/user/watch-inbox.service`:
+```
+[Unit]
+Description=AgentKit inbox watcher
+
+[Service]
+WorkingDirectory=/path/to/project
+EnvironmentFile=%h/.agentkit/env
+ExecStart=/path/to/project/scripts/agents/watch-inbox
+Restart=on-failure
+RestartPreventExitStatus=2 3 4 64
+
+[Install]
+WantedBy=default.target
+```
+
+---
+
 ## 🗂️ Repository layout
 
 ```

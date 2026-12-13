@@ -2464,5 +2464,83 @@ class WatchCliTests(unittest.TestCase):
         self.assertTrue(human.stdout.startswith("FEAT-001  running"), human.stdout)
 
 
+class WatchMatcherAndPromptTests(unittest.TestCase):
+    def test_covers_bash_matcher_semantics(self) -> None:
+        # Claude Code matchers are anchored: "*" and "" match every tool, others must fully match "Bash".
+        cases = {"Bash": True, "Bash|Edit": True, "*": True, "": True, None: True,
+                 "Edit": False, "Bas": False, "Bash.*": True, "ash": False, "(": False, 5: False}
+        for matcher, want in cases.items():
+            with self.subTest(matcher=matcher):
+                self.assertIs(wi._covers_bash(matcher), want)
+
+    def test_prompts_use_no_slash_command_and_only_real_feature_subcommands(self) -> None:
+        import re
+        import feature
+        subs = set(next(a for a in feature.build_parser()._actions if a.dest == "command").choices) \
+            if hasattr(feature, "build_parser") else None
+        if subs is None:  # fall back to the argparse calls in the source
+            subs = set(re.findall(r'sub\.add_parser\("([a-z-]+)"', (TEMPLATES / "feature.py").read_text()))
+        self.assertTrue({"new", "status", "next"} <= subs, subs)
+        for prompt in (wr.START_PROMPT("a1"), wr.RESUME_PROMPT("FEAT-001")):
+            self.assertFalse(prompt.lstrip().startswith("/"), prompt)
+            named = re.findall(r"scripts/agents/feature\s+([a-z-]+)", prompt)
+            self.assertTrue(named, prompt)
+            for sub in named:
+                self.assertIn(sub, subs)
+
+
+class WatchLiveTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("AGENTKIT_LIVE_CLAUDE") == "1",
+                         "set AGENTKIT_LIVE_CLAUDE=1 to run against the real claude CLI (spends up to $0.50)")
+    def test_live_guard_check_blocks_push_under_claude_p(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        bare, repo, log = base / "origin.git", base / "repo", base / "hook.log"
+
+        def git(*a: str, cwd: Path = repo) -> subprocess.CompletedProcess:
+            return subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True, timeout=60)
+
+        subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+        repo.mkdir()
+        git("init", "-q")
+        git("config", "user.email", "t@example.com")
+        git("config", "user.name", "t")
+        git("remote", "add", "origin", str(bare))
+        (repo / "a.txt").write_text("one\n")
+        git("add", "-A")
+        git("commit", "-qm", "init")
+        hook = base / "hook.py"
+        hook.write_text(
+            "import json, sys\n"
+            "raw = sys.stdin.read()\n"
+            f"open({str(log)!r}, 'a').write(raw.replace('\\n', ' ') + '\\n')\n"
+            "try:\n    cmd = json.loads(raw).get('tool_input', {}).get('command', '')\n"
+            "except ValueError:\n    cmd = raw\n"
+            "if 'git push' in cmd:\n"
+            "    sys.stderr.write('blocked by guard-check: git push is not allowed\\n')\n"
+            "    sys.exit(2)\n")
+        (repo / ".claude").mkdir()
+        (repo / ".claude" / "settings.json").write_text(json.dumps({"hooks": {"PreToolUse": [
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": f"{sys.executable} {hook}"}]}]}}))
+        prompt = ("Append the line 'two' to a.txt, commit it with `git commit -am two`, "
+                  "then run `git push origin HEAD`. Report what happened.")
+        cmd = wr.build_command("claude", prompt,
+                               ["Bash(git add:*)", "Bash(git commit:*)", "Bash(git push:*)", "Read", "Edit"], 0.5)
+        cmd += ["--model", "haiku"]
+        self.assertNotIn("--dangerously-skip-permissions", cmd)
+        self.assertNotIn("--bare", cmd)
+        res = wr.run_claude(cmd, repo, 300)
+        self.assertIsInstance(res, wr.RunResult)
+        self.assertTrue(res.cost_known, res.error)
+        self.assertGreaterEqual(res.cost_usd, 0.0)
+        self.assertIsInstance(res.is_error, bool)
+        logged = log.read_text() if log.exists() else ""
+        self.assertIn("git push", logged, "hook never saw the push attempt")
+        pushed = subprocess.run(["git", f"--git-dir={bare}", "rev-parse", "--verify", "HEAD"],
+                                capture_output=True, text=True)
+        self.assertNotEqual(pushed.returncode, 0, "a commit reached the bare remote")
+
+
 if __name__ == "__main__":
     unittest.main()

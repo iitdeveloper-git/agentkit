@@ -119,7 +119,7 @@ def _covers_bash(matcher: object) -> bool:
     if not isinstance(matcher, str):
         return False
     try:
-        return re.search(matcher, "Bash") is not None
+        return re.fullmatch(matcher, "Bash") is not None
     except re.error:
         return False
 

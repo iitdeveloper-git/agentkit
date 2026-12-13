@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -97,6 +99,50 @@ class WatchStateTests(unittest.TestCase):
             with self.assertRaises(ws.StateCorrupt):
                 ws.load(self.root)
             self.assertEqual(path.read_bytes(), raw)
+
+
+class WatchLockTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name).resolve()
+
+    def _git(self, *args: str, cwd: Path) -> None:
+        subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+
+    def _make_repo(self) -> Path:
+        repo = self.tmp / "main"
+        repo.mkdir()
+        self._git("init", "-q", cwd=repo)
+        self._git("config", "user.name", "T", cwd=repo)
+        self._git("config", "user.email", "t@example.com", cwd=repo)
+        self._git("commit", "-q", "--allow-empty", "-m", "init", cwd=repo)
+        return repo
+
+    def test_second_acquire_raises_already_running(self) -> None:
+        repo = self._make_repo()
+        fd = ws.acquire_lock(repo)
+        self.addCleanup(os.close, fd)
+        with self.assertRaises(ws.AlreadyRunning) as ctx:
+            ws.acquire_lock(repo)
+        self.assertIn("watch-inbox is already running", str(ctx.exception))
+        self.assertFalse(os.get_inheritable(fd))
+
+    def test_lock_released_when_fd_closed(self) -> None:
+        repo = self._make_repo()
+        os.close(ws.acquire_lock(repo))
+        fd = ws.acquire_lock(repo)
+        os.close(fd)
+
+    def test_worktree_and_main_checkout_share_one_lock(self) -> None:
+        repo = self._make_repo()
+        wt = self.tmp / "wt"
+        self._git("worktree", "add", "-q", str(wt), "-b", "task", cwd=repo)
+        fd = ws.acquire_lock(wt)
+        self.addCleanup(os.close, fd)
+        with self.assertRaises(ws.AlreadyRunning):
+            ws.acquire_lock(repo)
+        self.assertTrue((repo / ".agentkit" / "watch-inbox.lock").exists())
 
 
 if __name__ == "__main__":

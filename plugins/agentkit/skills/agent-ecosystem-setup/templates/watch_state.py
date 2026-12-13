@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
@@ -23,6 +24,34 @@ EMPTY_REASON = "paused (no reason given)"
 
 class StateCorrupt(Exception):
     """watch-state.json exists but cannot be parsed. Fail closed: never reset the spend counter."""
+
+
+class AlreadyRunning(Exception):
+    """Another watch-inbox process holds the single-instance lock."""
+
+
+def acquire_lock(root: Path) -> int:
+    """Take the single-instance lock on the MAIN checkout's .agentkit/ and return the open fd.
+
+    `root` may be any path inside the repo (worktrees resolve to the main checkout). The caller keeps the
+    fd for the process lifetime; the OS frees the lock when it is closed or the process dies. The fd is
+    non-inheritable so `claude -p` children never hold the lock.
+    """
+    import feature_state
+
+    d = agentkit_dir(feature_state.main_root(Path(root)))
+    d.mkdir(parents=True, exist_ok=True)
+    fd = os.open(d / "watch-inbox.lock", os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        os.set_inheritable(fd, False)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise AlreadyRunning("watch-inbox is already running (lock .agentkit/watch-inbox.lock)") from None
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def agentkit_dir(root: Path) -> Path:

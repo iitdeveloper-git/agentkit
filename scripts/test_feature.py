@@ -977,6 +977,73 @@ class Scaffold(Repo):
         self.assertEqual(res_cmd.returncode, 1)
         self.assertEqual(res_local.returncode, 0)
 
+    def test_scaffold_installs_watch_inbox(self) -> None:
+        project = self.project()
+        self.scaffold(project)
+        agents = project / "scripts" / "agents"
+        for name in ("watch_state.py", "watch_runner.py", "watch_inbox.py"):
+            self.assertTrue((agents / name).is_file(), name)
+        self.assertTrue(os.access(agents / "watch-inbox", os.X_OK))
+        self.assertEqual((project / ".gitignore").read_text().splitlines().count(".agentkit/"), 1)
+        self.scaffold_again(project)
+        self.assertEqual((project / ".gitignore").read_text().splitlines().count(".agentkit/"), 1)
+        res = subprocess.run([str(agents / "watch-inbox"), "--status"], cwd=project, env=self.env,
+                             capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+
+    def test_scaffold_only_watch_inbox_refuses_with_actionable_guard_check_text(self) -> None:
+        project = self.project()
+        self.scaffold(project)
+        with open(project / "ecosystem.yaml", "a", encoding="utf-8") as f:
+            f.write("\nwatch:\n  enabled: true\n  allowed_tools:\n    - Read\n")
+        env = {k: v for k, v in self.env.items() if not k.startswith("AGENTKIT_CONSOLE")}
+        res = subprocess.run([str(project / "scripts" / "agents" / "watch-inbox")], cwd=project, env=env,
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+        self.assertIn(".claude/settings.json", res.stderr + res.stdout)
+        self.assertIn("agent-ecosystem-setup", res.stderr + res.stdout)
+
+    def test_self_check_passes_once_guard_hook_and_allowlist_exist(self) -> None:
+        project = self.project()
+        self.scaffold(project)
+        (project / ".claude" / "settings.json").write_text(json.dumps({"hooks": {"PreToolUse": [
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 scripts/agents/guard-check"}]}]}}))
+        code = ("import sys, pathlib; sys.path.insert(0, 'scripts/agents'); import watch_inbox as w; "
+                "print(w.self_check(pathlib.Path('.'), sys.executable, ('Read',)))")
+        res = subprocess.run([sys.executable, "-B", "-c", code], cwd=project, env=self.env,
+                             capture_output=True, text=True)
+        self.assertEqual((res.returncode, res.stdout.strip()), (0, "[]"), res.stderr)
+
+    def test_template_allowlist_is_least_privilege(self) -> None:
+        text = (SKILL / "templates" / "ecosystem.yaml").read_text(encoding="utf-8")
+        text = text[text.index("# watch:"):text.index("\nmodels:")]
+        self.assertNotIn("Bash(git:*)", text)
+        self.assertNotIn("agents/gate", text)
+        for bad in ("git push", "git reset", "git clean", "git checkout"):
+            self.assertNotIn(f'"Bash({bad}', text)
+        self.assertIn('Bash(git commit:*)', text)
+
+    def test_readme_and_manifest_badge_version(self) -> None:
+        readme = (SKILL.parents[3] / "README.md").read_text(encoding="utf-8")
+        self.assertIn("version-1.4.0", readme)
+        self.assertNotIn("1.3.5", readme)
+
+    def scaffold_again(self, project: Path) -> None:
+        subprocess.run(["bash", str(SKILL / "scripts" / "scaffold.sh"), "--upgrade"], cwd=project, env=self.env,
+                       check=True, capture_output=True, text=True)
+
+    def test_scaffold_upgrade_installs_watch_inbox(self) -> None:
+        project = self.project()
+        self.git("init", "-q", "-b", "main", cwd=project)
+        (project / "scripts" / "agents").mkdir(parents=True)
+        (project / "scripts" / "agents" / "feature").write_text("old")
+        self.scaffold_again(project)
+        self.assertTrue(os.access(project / "scripts" / "agents" / "watch-inbox", os.X_OK))
+        self.assertTrue((project / "scripts" / "agents" / "watch_state.py").is_file())
+        self.assertIn(".agentkit/", (project / ".gitignore").read_text().splitlines())
+
     def test_scaffold_upgrade_updates_engine_and_old_ecosystem_yaml(self) -> None:
         project = self.project()
         self.git("init", "-q", "-b", "main", cwd=project)

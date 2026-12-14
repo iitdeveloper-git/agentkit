@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.3.5-3b82f6?style=for-the-badge" alt="Version 1.3.5" />
+  <img src="https://img.shields.io/badge/version-1.4.0-3b82f6?style=for-the-badge" alt="Version 1.4.0" />
   <img src="https://img.shields.io/badge/status-stable-22c55e?style=for-the-badge" alt="Status: stable" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-22c55e?style=for-the-badge" alt="Apache 2.0 License" /></a>
 </p>
@@ -330,6 +330,109 @@ Open-source reusable GitHub Actions for CI, security scans, Docker builds, rollb
 </td>
 </tr>
 </table>
+
+---
+
+## 🌙 Run it unattended
+
+`scripts/agents/watch-inbox` polls the Console inbox and drives queued requirements through `/feature` with headless `claude -p` runs, so you do not need a session open. It is off by default and costs nothing while the inbox is idle. It needs the **full AgentKit setup** before you enable it: the `agent-ecosystem-setup` skill phase that wires the `guard-check` PreToolUse hook in `.claude/settings.json`. Running `scaffold.sh` alone installs the command but not that hook, so `watch-inbox` exits 2 and prints the reason. Check at any time with `scripts/agents/watch-inbox --status` or `--dry-run --once`: both print the self-check result. For an existing repo, `scaffold.sh --upgrade` installs the watcher files but does not add the `watch:` block (an existing `ecosystem.yaml` is never overwritten): copy it by hand from `templates/ecosystem.yaml`.
+
+**Turn it on safely**
+
+1. Dry run first. It prints what it would start and spends nothing:
+   ```
+   scripts/agents/watch-inbox --dry-run --once
+   ```
+2. Review `watch.allowed_tools` in `ecosystem.yaml` (a commented `watch:` block ships with the template; an empty list fails the startup check). A starting point you must review, least privilege (no push, reset, clean, checkout or curl); add your own test command from `commands.test`:
+   ```
+   allowed_tools:
+     - "Bash(scripts/agents/feature:*)"
+     - "Bash(git add:*)"
+     - "Bash(git commit:*)"
+     - "Bash(git status:*)"
+     - "Bash(git diff:*)"
+     - "Bash(git log:*)"
+     - "Read"
+     - "Edit"
+     - "Write"
+     # - "Bash(pytest:*)"
+   ```
+   Then set `watch.enabled: true`.
+3. Start it: `scripts/agents/watch-inbox` (or `--once` for a single poll).
+
+**Control it**
+
+| Command | What it does |
+|---|---|
+| `watch-inbox --status` | Read-only: pause, spend today, failure count, halted features |
+| `watch-inbox --resume` | Owner: clears PAUSE, the failure counter, cooldown and halted features (cannot be combined with other flags) |
+| `touch .agentkit/PAUSE` | Kill switch: nothing new starts; `rm .agentkit/PAUSE` resumes |
+
+**Exit codes**
+
+| Code | Meaning |
+|---|---|
+| 0 | ok (also Ctrl-C) |
+| 1 | an `--once` poll errored (for example the Console was unreachable) |
+| 2 | startup self-check failed (each problem printed; nothing launched) |
+| 3 | already running (single-instance lock held) |
+| 4 | config or state error: bad `ecosystem.yaml`, not a git repo, corrupt or busy `watch-state.json`, or a failure that could not be recorded |
+| 64 | usage error |
+| 129, 143 | stopped by SIGHUP or SIGTERM during a live run: the running `claude` is killed, its reserved cost stays charged, and the next start counts it as one failure (cooldown) |
+
+**Safety.** Every run gets an explicit `--allowedTools` allowlist from `watch.allowed_tools`; `--dangerously-skip-permissions` is never used. An allowlist entry that starts with `-`, or has a `-` after a space (it could become a CLI flag such as `--bare`), is a config error (exit 4): write `Bash(pytest:*)`, not `Bash(pytest -q)`. Every run also gets a fixed `--disallowedTools` list that you cannot configure: `Edit` and `Write` are denied on `.agentkit/**`, `.claude/**`, `ecosystem.yaml` and `scripts/agents/**`. Otherwise one prompt-injected call could rewrite the watcher's state (spend, halted features), a feature's task stages (skip the owner gate), the hook or permission settings, or the enforcement scripts, and the next call would run with the weaker rules. Before every call the watcher also re-runs its self-check and compares `.claude/settings.json`, `.claude/settings.local.json`, `ecosystem.yaml` and `~/.claude/settings.json` with how they were when the watcher process started (one baseline per process, across all runs); any change writes `.agentkit/PAUSE` ("protected config changed during run: ...") and nothing more is launched until you check and run `watch-inbox --resume`. The watcher refuses to start (exit 2) unless `.claude/settings.json` registers a PreToolUse hook whose command runs `scripts/agents/guard-check`, and when `.claude/settings.json`, `.claude/settings.local.json` or `~/.claude/settings.json` sets `disableAllHooks: true`. The prompt carries only the inbox id, never the requirement text. Spend is capped by `budget.daily_usd_soft_cap` and `budget.max_run_hours_per_night`; before each call the watcher reserves that call's full per-call cap in `.agentkit/watch-state.json` (no reservation written, no call), and replaces it with the real cost afterwards; a run whose cost is unknown stays charged its full per-call cap. After `watch.max_consecutive_failures` failures in a row the watcher pauses itself. Medium or High work always stops at the owner gate until you run `feature approve` (there is no `watch.max_risk` setting in v1; if your config has one, the watcher warns that it is not enforced).
+
+**Known limits**
+- Budget reached before a feature starts: the item stays `queued` and the UI shows no note (posting `needs_info` would take it off the queue). The reason is in `watch-inbox --status`.
+- One watcher per repo. Two machines on one inbox may misattribute an item's status.
+- The risk ceiling only stops merges: the product manager classifies risk inside the run, so a High request still costs a PM and architect call before it waits for you.
+- A watcher failure halts that feature until `watch-inbox --resume`. A CEO reply to the `needs_info` the watcher posted after such a failure is ignored until then: the feature is halted and still `running` locally, not `waiting-ceo`.
+- The watcher never resumes or starts anything while a feature without an inbox id is `running` (an interactive run) or while any feature holds live job claims: `feature next --resume` takes over every feature's jobs. Claims expire after 2 hours. Claims made by a watcher call stay live after the call crashes, times out, stops at the budget, or is halted and later cleared with `--resume`, so in any of those cases the watcher may stay idle for up to 2 hours.
+- Allowlisted Bash commands can still write files or run code. `Bash(git log:*)` can write any file with `--output=<path>`, `Bash(git diff:*)` likewise, and test runners run arbitrary project code. The `Edit`/`Write` deny list reduces the risk but does not remove it, and the integrity check only notices a changed config after the fact, before the next call. For production-critical repos, run the watcher in a sandbox or container.
+- The budget is per UTC day and is re-read before every call, so a run that crosses 00:00 UTC can spend up to twice `budget.daily_usd_soft_cap` in one night.
+- `budget.max_run_hours_per_night` and `watch.max_calls_per_feature` apply per drive (one start or resume of one feature), not per night. A drive that hits either limit counts as a failure and halts the feature, so in practice they are per feature until you run `watch-inbox --resume`.
+- The Console inbox list is not paginated today (the server returns every item for the repo, newest first, and the client sends no page or limit). If the Console adds paging later, the watcher reads only the first page and could miss the oldest queued items.
+- The headless prompt (plain text, no `/feature` slash command) has not yet been run against a real item; run one small item with `--once` and watch it before leaving the watcher alone.
+
+**Run it as a service** (examples only; setup installs nothing). Replace `/path/to/project`.
+
+Both examples restart the watcher only after a crash (killed by an unexpected signal). They never restart it after an exit code, so the documented codes 2, 3, 4 and 64 (and 0, 1, 129, 143) stay stopped until you look. Restarting after exit 4 would be dangerous: a full disk makes spend unrecordable, and each restart could launch another call whose cost is never recorded. Both wait 60 seconds before a restart.
+
+Keep the Console token out of the unit file: a LaunchAgent plist is world-readable (0644) by default. Put the credentials in a `chmod 600` file (JSON `{"console_url": "...", "tokens": {"<repo>": "<token>"}}`, the same format as `~/.agentkit/credentials`, which is used when you set nothing) and point `AGENTKIT_CREDENTIALS_FILE` at it, or `chmod 600` the plist if you must put the token inline.
+
+launchd, `~/Library/LaunchAgents/com.agentkit.watch-inbox.plist`:
+```
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.agentkit.watch-inbox</string>
+  <key>ProgramArguments</key><array><string>/path/to/project/scripts/agents/watch-inbox</string></array>
+  <key>WorkingDirectory</key><string>/path/to/project</string>
+  <key>EnvironmentVariables</key><dict>
+    <key>AGENTKIT_CREDENTIALS_FILE</key><string>/Users/you/.agentkit/credentials</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>Crashed</key><true/></dict>
+  <key>ThrottleInterval</key><integer>60</integer>
+</dict></plist>
+```
+
+systemd user unit, `~/.config/systemd/user/watch-inbox.service` (create `~/.agentkit/env` with the two `AGENTKIT_*` variables, `chmod 600`, never in git; or drop the `EnvironmentFile` line if you do not need it):
+```
+[Unit]
+Description=AgentKit inbox watcher
+
+[Service]
+WorkingDirectory=/path/to/project
+EnvironmentFile=%h/.agentkit/env
+ExecStart=/path/to/project/scripts/agents/watch-inbox
+Restart=on-abnormal
+RestartSec=60
+RestartPreventExitStatus=2 3 4 64
+
+[Install]
+WantedBy=default.target
+```
 
 ---
 

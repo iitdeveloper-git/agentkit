@@ -61,13 +61,14 @@ cp_safe "$SKILL_DIR/templates/role.md"                   docs/agent-ecosystem/ro
 
 # Feature engine (/feature) and the telemetry it logs through
 exe() { local had=0; [[ -e "$2" ]] && had=1; cp_safe "$1" "$2"; if ((!had && !DRY)); then chmod +x "$2"; fi; }
-engine=(feature_config feature_state feature_steps feature_git feature_records feature_inbox console_inbox)
+engine=(feature_config feature_state feature_steps feature_git feature_records feature_inbox console_inbox watch_state watch_runner watch_inbox)
 if ((UPGRADE)); then
   for m in "${engine[@]}" telemetry_outbox; do cp_upgrade "$SKILL_DIR/templates/$m.py" "scripts/agents/$m.py" 0; done
   cp_upgrade "$SKILL_DIR/templates/feature.py" scripts/agents/feature 1
   cp_upgrade "$SKILL_DIR/templates/log_event.py" scripts/agents/log-event 1
   cp_upgrade "$SKILL_DIR/templates/console_inbox.py" scripts/agents/console-inbox 1
   cp_upgrade "$SKILL_DIR/templates/log_mistake.py" scripts/agents/log-mistake 1
+  cp_upgrade "$SKILL_DIR/templates/watch_inbox.py" scripts/agents/watch-inbox 1
   cp_upgrade "$SKILL_DIR/templates/feature-command.md" .claude/commands/feature.md 0
   if [[ -f ecosystem.yaml ]]; then
     python3 - "$ROOT" "$DRY" <<'PY'
@@ -102,6 +103,7 @@ else
   clash=""
   differs() { [[ -e "$2" ]] && ! cmp -s "$1" "$2" && clash="$clash $2"; return 0; }
   differs "$SKILL_DIR/templates/feature.py" scripts/agents/feature
+  differs "$SKILL_DIR/templates/watch_inbox.py" scripts/agents/watch-inbox
   differs "$SKILL_DIR/templates/feature-command.md" .claude/commands/feature.md
   for m in "${engine[@]}"; do differs "$SKILL_DIR/templates/$m.py" "scripts/agents/$m.py"; done
   # the logger may already be there from an earlier setup: keep it
@@ -115,6 +117,7 @@ else
   else
     for m in "${engine[@]}"; do cp_safe "$SKILL_DIR/templates/$m.py" "scripts/agents/$m.py"; done
     exe "$SKILL_DIR/templates/feature.py" scripts/agents/feature
+    exe "$SKILL_DIR/templates/watch_inbox.py" scripts/agents/watch-inbox
     cp_safe "$SKILL_DIR/templates/feature-command.md" .claude/commands/feature.md
   fi
 fi

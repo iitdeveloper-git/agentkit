@@ -45,6 +45,7 @@ class Config:
     hosting: str
     enforcement_paths: tuple[str, ...]
     protected_paths: tuple[str, ...]
+    hq_required: bool = False
 
 
 def _strip_comment(line: str) -> str:
@@ -124,6 +125,17 @@ def parse_yaml_subset(text: str) -> dict:
     return data
 
 
+def read_hq_required(data: dict) -> bool:
+    """A malformed HQ policy never silently disables the gate."""
+    block = data.get("hq", {})
+    if not isinstance(block, dict):
+        raise ConfigError("ecosystem.yaml: hq must be a mapping")
+    value = block.get("required", "false")
+    if not isinstance(value, str) or value.strip().lower() not in ("true", "false"):
+        raise ConfigError("ecosystem.yaml: hq.required must be true or false")
+    return value.strip().lower() == "true"
+
+
 def load_config(root: Path) -> Config:
     path = root / "ecosystem.yaml"
     try:
@@ -185,4 +197,5 @@ def load_config(root: Path) -> Config:
         hosting=str(hosting.get("provider") or "none"),
         enforcement_paths=tuple(dict.fromkeys([*ENFORCEMENT_PATHS, *(extra if isinstance(extra, list) else [])])),
         protected_paths=tuple(dict.fromkeys([*PROTECTED_PATHS, *(secrets if isinstance(secrets, list) else [])])),
+        hq_required=read_hq_required(data),
     )

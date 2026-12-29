@@ -333,6 +333,14 @@ Open-source reusable GitHub Actions for CI, security scans, Docker builds, rollb
 
 ---
 
+## 🔒 Optional HQ registration mode
+
+If an organization links the Console to an authoritative issue tracker and a matching work register, the owner may set `hq.required: true` in a project's `ecosystem.yaml` after validating that integration. Standalone installs stay unchanged (`false` by default). Existing configurations are not changed by scaffold upgrades; add the option only after review.
+
+- Use `scripts/agents/feature new --from-inbox <id>` for a registered, dispatchable current-sprint item; direct local starts and old unregistered features are refused. The engine verifies the queued item, authoritative claim response, and live registration before releasing jobs, accepting results, or continuing/merging. If the Console is unavailable or registration is changed/revoked, it fails closed at the next gate; it cannot stop a tool already running inside a job.
+- The Console must supply `hq_registration` with `jira_key`, `task_id`, `placement` (`current` required), positive/nonempty `sprint_id`, `registration_status: registered`, and boolean `dispatch_allowed: true` on the authenticated current item and claim. It must revalidate against authoritative records and permissions. The local engine stores only registration identity in its ignored feature state. The same Jira or work-register ID cannot create another local feature.
+- In HQ mode the engine stops a tested change at founder review: neither autonomous merge nor a local terminal approval is sufficient to publish. A separate verified founder-approval and merge-reconciliation integration is required for completion through the engine. Existing repo review/test gates remain intact; do not enable unattended work or grant additional permissions automatically. Any custom runner needs equivalent checks.
+
 ## 🌙 Run it unattended
 
 `scripts/agents/watch-inbox` polls the Console inbox and drives queued requirements through `/feature` with headless `claude -p` runs, so you do not need a session open. It is off by default and costs nothing while the inbox is idle. It needs the **full AgentKit setup** before you enable it: the `agent-ecosystem-setup` skill phase that wires the `guard-check` PreToolUse hook in `.claude/settings.json`. Running `scaffold.sh` alone installs the command but not that hook, so `watch-inbox` exits 2 and prints the reason. Check at any time with `scripts/agents/watch-inbox --status` or `--dry-run --once`: both print the self-check result. For an existing repo, `scaffold.sh --upgrade` installs the watcher files but does not add the `watch:` block (an existing `ecosystem.yaml` is never overwritten): copy it by hand from `templates/ecosystem.yaml`.

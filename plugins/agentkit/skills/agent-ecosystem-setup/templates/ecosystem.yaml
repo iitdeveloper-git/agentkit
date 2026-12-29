@@ -82,6 +82,12 @@ guardrails:
     - "gh workflow run deploy-uat*"
   blocked_workflows: ["deploy-prod.yml", "deploy-uat.yml"]
 
+# Optional organization governance gate. Enable after the owner has verified the
+# Console's live Jira + task-register integration. In HQ mode no free-text/local
+# starts are allowed; only a registered, eligible, current sprint Console claim.
+hq:
+  required: false
+
 autonomy:
   level: C                    # C -> B needs owner approval; A = everything manual
   mode: gated                 # gated | release-approval (team merges to integration; owner approves the release)

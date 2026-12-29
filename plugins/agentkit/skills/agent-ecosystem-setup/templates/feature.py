@@ -18,6 +18,7 @@ from feature_config import ConfigError, load_config  # noqa: E402
 import feature_state as fs  # noqa: E402
 import feature_steps as steps  # noqa: E402
 import feature_inbox as inbox  # noqa: E402
+import feature_hq as hq  # noqa: E402
 import console_inbox  # noqa: E402
 import urllib.error  # noqa: E402
 
@@ -27,7 +28,7 @@ def require_terminal(what: str) -> None:
         raise fs.StateError(f"'{what}' is for the owner: run it yourself in a terminal")
 
 
-def claim_from_inbox(wanted: str) -> dict:
+def claim_from_inbox(wanted: str, hq_required: bool = False) -> dict:
     """Pick a queued Console inbox item (the oldest, or the named one) and claim it."""
     try:
         queued = console_inbox.list_inbox("queued")
@@ -38,10 +39,23 @@ def claim_from_inbox(wanted: str) -> dict:
                 raise fs.StateError(f"{wanted} is not a queued item of this repo's inbox")
         if not queued:
             return {}
+        if hq_required:
+            if wanted:
+                hq.registration(queued[0], inbox_id=wanted, status="queued")
+            else:
+                queued = [i for i in queued if hq.eligible(i)]
+                if not queued:
+                    raise fs.StateError("no queued requirements have an eligible HQ registration")
         item = queued[0]
         if not str(item.get("requirement") or item.get("title") or "").strip():
             raise fs.StateError(f"inbox item {item.get('inbox_id')} has no text")
-        console_inbox.claim_item(str(item["inbox_id"]))
+        claimed = console_inbox.claim_item(str(item["inbox_id"]))
+        if hq_required:
+            identity = hq.registration(item, inbox_id=str(item["inbox_id"]), status="queued")
+            hq.registration(claimed, inbox_id=str(item["inbox_id"]), status="in_progress", expected=identity)
+            if not str(claimed.get("requirement") or claimed.get("title") or "").strip():
+                raise fs.StateError("claimed HQ requirement has no text; owner must reconcile")
+            return claimed  # authoritative claim, not the earlier list
         return item
     except urllib.error.HTTPError as exc:
         raise fs.StateError(f"the Console refused ({exc.code}); the item may already be claimed") from exc
@@ -50,24 +64,29 @@ def claim_from_inbox(wanted: str) -> dict:
 
 
 def cmd_new(root: Path, args: argparse.Namespace) -> None:
-    load_config(root)
+    cfg = load_config(root)
     if args.from_inbox is not None:
         if args.request.strip():
             raise fs.StateError("give either the request text or --from-inbox, not both")
-        item = claim_from_inbox(args.from_inbox.strip())
+        item = claim_from_inbox(args.from_inbox.strip(), cfg.hq_required)
         if not item:
             print("no queued requirements in the Console inbox")
             return
         text = str(item.get("requirement") or item.get("title")).strip()
+        identity = hq.registration(item, inbox_id=str(item["inbox_id"]), status="in_progress") if cfg.hq_required else None
         try:
-            print(fs.create_feature(root, text, inbox_id=str(item["inbox_id"])))
+            print(fs.create_feature(root, text, inbox_id=str(item["inbox_id"]), hq_registration=identity))
         except Exception:
-            try:  # do not leave the item claimed by nobody
-                console_inbox.update_status(str(item["inbox_id"]), "queued", role="manager", note="could not start")
-            except Exception:
-                pass
+            # Never requeue a failed HQ registration or duplicate local mapping on behalf of its owner.
+            if not cfg.hq_required:
+                try:  # do not leave the item claimed by nobody
+                    console_inbox.update_status(str(item["inbox_id"]), "queued", role="manager", note="could not start")
+                except Exception:
+                    pass
             raise
         return
+    if cfg.hq_required:
+        raise fs.StateError("HQ mode disables direct feature start; use an eligible registered Console inbox item")
     request = args.request.strip()
     if not request:
         raise fs.StateError("the request is empty")

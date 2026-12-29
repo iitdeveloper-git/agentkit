@@ -109,13 +109,26 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def create_feature(root: Path, request: str, inbox_id: str = "") -> str:
+def create_feature(root: Path, request: str, inbox_id: str = "", hq_registration: dict | None = None) -> str:
     with locked(root):
+        if hq_registration is not None:
+            if not inbox_id:
+                raise StateError("HQ registration requires a Console inbox item")
+            for existing in all_features(root):
+                previous = existing.get("hq_registration")
+                if existing.get("inbox_id") == inbox_id or (
+                    isinstance(previous, dict) and (
+                        previous.get("jira_key") == hq_registration["jira_key"] or
+                        previous.get("task_id") == hq_registration["task_id"]
+                    )
+                ):
+                    raise StateError("HQ registration already has a local feature; reconcile instead of duplicating it")
         numbers = [int(p.stem.split("-")[1]) for p in state_dir(root).glob("FEAT-*.json")]
         fid = f"FEAT-{max(numbers, default=0) + 1:03d}"
         save_feature(root, {
             "id": fid, "request": request, "created": now(), "status": "running", "stage": "intake",
             "results": {}, "claims": {}, "questions": [], "answers": [], "tasks": {}, "note": "",
             **({"inbox_id": inbox_id, "posted": "in_progress"} if inbox_id else {}),
+            **({"hq_registration": hq_registration} if hq_registration is not None else {}),
         })
     return fid

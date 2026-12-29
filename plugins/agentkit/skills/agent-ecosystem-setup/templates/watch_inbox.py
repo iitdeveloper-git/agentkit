@@ -35,10 +35,11 @@ sys.dont_write_bytecode = True  # never leave __pycache__ in the user's project
 
 import console_inbox
 import feature_inbox
+import feature_hq as hq
 import feature_state
 import watch_runner
 import watch_state
-from feature_config import ConfigError, parse_yaml_subset
+from feature_config import ConfigError, parse_yaml_subset, read_hq_required
 
 @dataclass(frozen=True)
 class WatchConfig:
@@ -50,6 +51,7 @@ class WatchConfig:
     allowed_tools: tuple = ()
     daily_usd_soft_cap: float = 10.0
     max_run_hours: float = 3.0
+    hq_required: bool = False
 
 
 def _block(data: dict, name: str) -> dict:
@@ -112,6 +114,7 @@ def load_watch_config(root: Path) -> WatchConfig:
         allowed_tools=_tools(w["allowed_tools"]) if "allowed_tools" in w else d.allowed_tools,
         daily_usd_soft_cap=_number("budget.daily_usd_soft_cap", b["daily_usd_soft_cap"]) if "daily_usd_soft_cap" in b else d.daily_usd_soft_cap,
         max_run_hours=_number("budget.max_run_hours_per_night", b["max_run_hours_per_night"]) if "max_run_hours_per_night" in b else d.max_run_hours,
+        hq_required=read_hq_required(data),
     )
 
 
@@ -235,6 +238,11 @@ def next_action(root: Path, cfg: WatchConfig, now: float, today: str) -> Action:
     features = feature_state.all_features(feature_state.main_root(root))
     for f in features:
         if f.get("status") == "waiting-ceo" and feature_inbox.pull_reply(f):
+            if cfg.hq_required:
+                try:
+                    hq.verify_state(f)
+                except feature_state.StateError as exc:
+                    return Action("idle", reason=str(exc))
             return Action("answer", feature_id=str(f["id"]))
     running = [f for f in features if f.get("status") == "running"]
     # C1: `feature next --resume` clears the claims of EVERY feature, so the watcher must never resume or start while
@@ -250,6 +258,11 @@ def next_action(root: Path, cfg: WatchConfig, now: float, today: str) -> Action:
     halted = state["halted"]
     for f in owned:
         if str(f["id"]) not in halted and not waiting_for_owner(f):
+            if cfg.hq_required:
+                try:
+                    hq.verify_state(f)
+                except feature_state.StateError as exc:
+                    return Action("idle", reason=str(exc))
             return Action("resume", inbox_id=str(f["inbox_id"]), feature_id=str(f["id"]))
     for f in owned:  # nothing resumable: say why; these still block `start` (one run at a time)
         fid = str(f["id"])
@@ -270,6 +283,9 @@ def next_action(root: Path, cfg: WatchConfig, now: float, today: str) -> Action:
         f = by_inbox.get(iid)
         if f is not None:
             skipped = skipped or f"item {iid} already has {f['id']} (status {f.get('status')}); owner: feature retry"
+            continue
+        if cfg.hq_required and not hq.eligible(item):
+            skipped = skipped or "HQ registration not eligible; no agent run started"
             continue
         if not watch_runner.valid_inbox_id(iid):
             return Action("invalid", inbox_id=iid, reason="inbox id has unsafe characters; not starting it")
@@ -800,6 +816,16 @@ def _drive(root: Path, cfg: WatchConfig, runner: Runner, first_prompt: str, *, n
         changed = _integrity_problem(main, cfg, baseline)
         if changed is not None:
             return _protected_stop(root, changed, emit_fn)
+        if cfg.hq_required:
+            try:
+                if feature is None:
+                    item = console_inbox.get_item(inbox_id, status="queued")
+                    hq.registration(item, inbox_id=inbox_id, status="queued")
+                else:
+                    hq.verify_state(feature)
+            except Exception:
+                print("watch-inbox: HQ registration not eligible or unavailable; nothing launched", file=sys.stderr)
+                return "paused"
         # I2: charge the per-call cap BEFORE launching (in_flight), so an interrupted watcher never leaves a paid
         # call unaccounted; no launch when the reservation cannot be written.
         unreserved = _charge(root, lambda: watch_state.reserve(root, budget, today, now()),

@@ -111,7 +111,7 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _request(method: str, path: str, body: dict[str, Any] | None = None, *, timeout_s: float = 5.0) -> dict[str, Any]:
+def _request(method: str, path: str, body: dict[str, Any] | None = None, *, timeout_s: float = 5.0, capable: bool = False) -> dict[str, Any]:
     base, token = _resolve_credentials()
     if not base or not token:
         raise RuntimeError("AGENTKIT_CONSOLE_URL and AGENTKIT_INGEST_TOKEN must be set (or configured in ~/.agentkit/credentials)")
@@ -119,6 +119,8 @@ def _request(method: str, path: str, body: dict[str, Any] | None = None, *, time
         raise RuntimeError("Refusing non-HTTPS AGENTKIT_CONSOLE_URL")
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    if capable:
+        headers["X-HQ-Capability"] = "agent-registration-v1"
     if data is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
@@ -127,32 +129,48 @@ def _request(method: str, path: str, body: dict[str, Any] | None = None, *, time
         return json.loads(resp.read().decode("utf-8"))
 
 
-def list_inbox(status: str = "queued") -> list[dict[str, Any]]:
+def list_inbox(status: str = "queued", *, capable: bool = False) -> list[dict[str, Any]]:
     qs = urllib.parse.urlencode({"status": status}) if status else ""
     suffix = f"?{qs}" if qs else ""
-    res = _request("GET", f"/api/v1/inbox{suffix}")
+    res = _request("GET", f"/api/v1/inbox{suffix}", capable=True) if capable else _request("GET", f"/api/v1/inbox{suffix}")
     return list(res.get("items") or [])
 
 
-def get_item(inbox_id: str, status: str = "") -> dict[str, Any] | None:
-    for item in list_inbox(status=status):
+def get_item(inbox_id: str, status: str = "", *, capable: bool = False) -> dict[str, Any] | None:
+    for item in (list_inbox(status=status, capable=True) if capable else list_inbox(status=status)):
         if str(item.get("inbox_id") or "") == inbox_id:
             return item
     return None
 
 
-def claim_item(inbox_id: str) -> dict[str, Any]:
-    res = _request("POST", f"/api/v1/inbox/{urllib.parse.quote(inbox_id, safe='')}/claim", {})
+def claim_item(inbox_id: str, *, capable: bool = False) -> dict[str, Any]:
+    path = f"/api/v1/inbox/{urllib.parse.quote(inbox_id, safe='')}/claim"
+    res = _request("POST", path, {}, capable=True) if capable else _request("POST", path, {})
     return dict(res.get("item") or {})
 
 
-def update_status(inbox_id: str, status: str, *, role: str = "agent", note: str = "") -> dict[str, Any]:
+def update_status(inbox_id: str, status: str, *, role: str = "agent", note: str = "", capable: bool = False) -> dict[str, Any]:
     res = _request(
         "POST",
         f"/api/v1/inbox/{urllib.parse.quote(inbox_id, safe='')}/status",
         {"status": status, "role": role, "note": note},
+        **({"capable": True} if capable else {}),
     )
     return dict(res.get("item") or {})
+
+
+def list_registration() -> list[dict[str, Any]]:
+    return list(_request("GET", "/api/v1/inbox/registration", capable=True).get("items") or [])
+
+
+def claim_registration(inbox_id: str) -> dict[str, Any]:
+    path = f"/api/v1/inbox/{urllib.parse.quote(inbox_id, safe='')}/registration/claim"
+    return _request("POST", path, {}, capable=True)
+
+
+def report_registration(inbox_id: str, report: dict[str, Any]) -> dict[str, Any]:
+    path = f"/api/v1/inbox/{urllib.parse.quote(inbox_id, safe='')}/registration/report"
+    return _request("POST", path, report, capable=True)
 
 
 def main(argv: list[str] | None = None) -> int:

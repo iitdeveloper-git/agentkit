@@ -46,6 +46,7 @@ class Config:
     enforcement_paths: tuple[str, ...]
     protected_paths: tuple[str, ...]
     hq_required: bool = False
+    hq_registration_mode: str = "console"
 
 
 def _strip_comment(line: str) -> str:
@@ -136,6 +137,16 @@ def read_hq_required(data: dict) -> bool:
     return value.strip().lower() == "true"
 
 
+def read_hq_registration_mode(data: dict) -> str:
+    required = read_hq_required(data)
+    mode = data.get("hq", {}).get("registration_mode", "console")
+    if not isinstance(mode, str) or mode not in ("console", "agent"):
+        raise ConfigError("ecosystem.yaml: hq.registration_mode must be console or agent")
+    if mode == "agent" and not required:
+        raise ConfigError("ecosystem.yaml: hq.registration_mode: agent requires hq.required: true")
+    return mode
+
+
 def load_config(root: Path) -> Config:
     path = root / "ecosystem.yaml"
     try:
@@ -198,4 +209,5 @@ def load_config(root: Path) -> Config:
         enforcement_paths=tuple(dict.fromkeys([*ENFORCEMENT_PATHS, *(extra if isinstance(extra, list) else [])])),
         protected_paths=tuple(dict.fromkeys([*PROTECTED_PATHS, *(secrets if isinstance(secrets, list) else [])])),
         hq_required=read_hq_required(data),
+        hq_registration_mode=read_hq_registration_mode(data),
     )

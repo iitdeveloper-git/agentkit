@@ -39,7 +39,7 @@ import feature_hq as hq
 import feature_state
 import watch_runner
 import watch_state
-from feature_config import ConfigError, parse_yaml_subset, read_hq_required
+from feature_config import ConfigError, parse_yaml_subset, read_hq_required, read_hq_registration_mode
 
 @dataclass(frozen=True)
 class WatchConfig:
@@ -52,6 +52,7 @@ class WatchConfig:
     daily_usd_soft_cap: float = 10.0
     max_run_hours: float = 3.0
     hq_required: bool = False
+    hq_registration_mode: str = "console"
 
 
 def _block(data: dict, name: str) -> dict:
@@ -115,6 +116,7 @@ def load_watch_config(root: Path) -> WatchConfig:
         daily_usd_soft_cap=_number("budget.daily_usd_soft_cap", b["daily_usd_soft_cap"]) if "daily_usd_soft_cap" in b else d.daily_usd_soft_cap,
         max_run_hours=_number("budget.max_run_hours_per_night", b["max_run_hours_per_night"]) if "max_run_hours_per_night" in b else d.max_run_hours,
         hq_required=read_hq_required(data),
+        hq_registration_mode=read_hq_registration_mode(data),
     )
 
 
@@ -235,12 +237,18 @@ def next_action(root: Path, cfg: WatchConfig, now: float, today: str) -> Action:
     until = state["cooldown_until"]
     if not (isinstance(until, (int, float)) and math.isfinite(until)) or until > now:
         return Action("cooldown", reason=f"cooling down until {until}")
+    agent_mode = cfg.hq_registration_mode == "agent"
+    if agent_mode:
+        try:
+            hq.local_adapter(feature_state.main_root(root))
+        except feature_state.StateError:
+            return Action("idle", reason="HQ local verification connector unavailable; use feature register --list / --claim-only in authorized AI session; execution remains blocked")
     features = feature_state.all_features(feature_state.main_root(root))
     for f in features:
         if f.get("status") == "waiting-ceo" and feature_inbox.pull_reply(f):
-            if cfg.hq_required:
+            if cfg.hq_required or hq.is_agent_state(f):
                 try:
-                    hq.verify_state(f)
+                    hq.verify_state(f, feature_state.main_root(root), agent_mode=agent_mode)
                 except feature_state.StateError as exc:
                     return Action("idle", reason=str(exc))
             return Action("answer", feature_id=str(f["id"]))
@@ -258,9 +266,9 @@ def next_action(root: Path, cfg: WatchConfig, now: float, today: str) -> Action:
     halted = state["halted"]
     for f in owned:
         if str(f["id"]) not in halted and not waiting_for_owner(f):
-            if cfg.hq_required:
+            if cfg.hq_required or hq.is_agent_state(f):
                 try:
-                    hq.verify_state(f)
+                    hq.verify_state(f, feature_state.main_root(root), agent_mode=agent_mode)
                 except feature_state.StateError as exc:
                     return Action("idle", reason=str(exc))
             return Action("resume", inbox_id=str(f["inbox_id"]), feature_id=str(f["id"]))
@@ -270,7 +278,7 @@ def next_action(root: Path, cfg: WatchConfig, now: float, today: str) -> Action:
             return Action("idle", reason=f"{fid} halted by watch-inbox ({halted[fid]}); owner: run 'watch-inbox --resume'")
         return Action("idle", reason=f"{fid} waits for owner approval: run 'feature approve <task>'")
     by_inbox = {str(f["inbox_id"]): f for f in features if f.get("inbox_id")}
-    items = [i for i in console_inbox.list_inbox("queued") if isinstance(i, dict)]
+    items = [i for i in console_inbox.list_inbox("queued", **({"capable": True} if agent_mode else {})) if isinstance(i, dict)]
 
     def key(i: dict) -> tuple:
         c = i.get("created_at")
@@ -284,12 +292,23 @@ def next_action(root: Path, cfg: WatchConfig, now: float, today: str) -> Action:
         if f is not None:
             skipped = skipped or f"item {iid} already has {f['id']} (status {f.get('status')}); owner: feature retry"
             continue
-        if cfg.hq_required and not hq.eligible(item):
+        if cfg.hq_required and not hq.eligible(item, agent_mode=agent_mode):
             skipped = skipped or "HQ registration not eligible; no agent run started"
             continue
         if not watch_runner.valid_inbox_id(iid):
             return Action("invalid", inbox_id=iid, reason="inbox id has unsafe characters; not starting it")
         return Action("start", inbox_id=iid)
+    if agent_mode:
+        pending = sorted((i for i in console_inbox.list_registration() if isinstance(i, dict)), key=key)
+        for item in pending:
+            iid = str(item.get("inbox_id") or "")
+            if not watch_runner.valid_inbox_id(iid):
+                continue  # never mutate an unsafe identifier
+            try:
+                hq.registration_request(item, inbox_id=iid)
+            except feature_state.StateError:
+                continue
+            return Action("register", inbox_id=iid)
     return Action("idle", reason=skipped)
 
 
@@ -305,7 +324,7 @@ class _Signalled(BaseException):
         self.signum = signum
 
 
-_ACT = ("start", "resume", "answer", "invalid")
+_ACT = ("start", "resume", "answer", "invalid", "register")
 
 
 def backoff_seconds(attempt: int, base: int, cap: int = 300, jitter: Callable[[], float] = random.random) -> float:
@@ -632,12 +651,12 @@ def _is_paused(root: Path) -> bool:
         return True  # unreadable PAUSE: fail closed
 
 
-def _post_needs_info(inbox_id: str, note: str) -> bool:
+def _post_needs_info(inbox_id: str, note: str, *, agent_mode: bool = False) -> bool:
     """Best effort: a Console error here must never hide the failure accounting. True when posted."""
     if not inbox_id:
         return False
     try:
-        console_inbox.update_status(inbox_id, "needs_info", role="manager", note=_clean_note(note, MAX_NOTE))
+        console_inbox.update_status(inbox_id, "needs_info", role="manager", note=_clean_note(note, MAX_NOTE), **({"capable": True} if agent_mode else {}))
         return True
     except Exception as exc:
         print(f"watch-inbox: could not post needs_info to {inbox_id} ({type(exc).__name__}: {_safe_str(exc)[:200]})",
@@ -660,15 +679,15 @@ def _mark_posted(root: Path, feature_id: str, status: str) -> None:
 
 
 def _post_for_feature(root: Path, feature: dict, inbox_id: str, note: str) -> None:
-    if _post_needs_info(str(feature.get("inbox_id") or inbox_id), note):
+    if _post_needs_info(str(feature.get("inbox_id") or inbox_id), note, agent_mode=hq.is_agent_state(feature)):
         _mark_posted(root, str(feature["id"]), "needs_info")
 
 
-def _item_status(inbox_id: str) -> str:
+def _item_status(inbox_id: str, *, agent_mode: bool = False) -> str:
     """'queued', 'in_progress' or '' (not found among those, or the Console is unreachable)."""
     for status in ("queued", "in_progress"):
         try:
-            if console_inbox.get_item(inbox_id, status=status):
+            if console_inbox.get_item(inbox_id, status=status, **({"capable": True} if agent_mode else {})):
                 return status
         except Exception as exc:
             print(f"watch-inbox: cannot read inbox item {inbox_id} ({type(exc).__name__}: {_safe_str(exc)[:200]})",
@@ -689,8 +708,9 @@ def _report_failure(root: Path, inbox_id: str, feature_id: str, reason: str) -> 
         return feature
     if not inbox_id:
         return None
-    if _item_status(inbox_id) == "in_progress":  # (c) claimed, but no feature was written
-        _post_needs_info(inbox_id, PRE_FEATURE_NOTE)
+    agent_mode = load_watch_config(feature_state.main_root(root)).hq_registration_mode == "agent"
+    if _item_status(inbox_id, agent_mode=agent_mode) == "in_progress":  # (c) claimed, but no feature was written
+        _post_needs_info(inbox_id, PRE_FEATURE_NOTE, agent_mode=agent_mode)
     # (b) still queued (no claim made), or unknown: leave the item alone
     return None
 
@@ -816,13 +836,16 @@ def _drive(root: Path, cfg: WatchConfig, runner: Runner, first_prompt: str, *, n
         changed = _integrity_problem(main, cfg, baseline)
         if changed is not None:
             return _protected_stop(root, changed, emit_fn)
-        if cfg.hq_required:
+        if cfg.hq_required or (feature is not None and hq.is_agent_state(feature)):
+            agent_mode = cfg.hq_registration_mode == "agent"
             try:
                 if feature is None:
-                    item = console_inbox.get_item(inbox_id, status="queued")
-                    hq.registration(item, inbox_id=inbox_id, status="queued")
+                    item = console_inbox.get_item(inbox_id, status="queued", **({"capable": True} if agent_mode else {}))
+                    identity = hq.registration(item, inbox_id=inbox_id, status="queued", agent_mode=agent_mode)
+                    if agent_mode:
+                        hq.verify_local(main, identity, phase="start")
                 else:
-                    hq.verify_state(feature)
+                    hq.verify_state(feature, main, agent_mode=agent_mode)
             except Exception:
                 print("watch-inbox: HQ registration not eligible or unavailable; nothing launched", file=sys.stderr)
                 return "paused"
@@ -886,7 +909,18 @@ def make_handler(root: Path, cfg: WatchConfig, runner: Runner | None = None, *,
             watch_state.record_success(root)
 
     def handle(action: Action) -> None:
-        if action.kind == "start":
+        if action.kind == "register":
+            if not cfg.hq_required or cfg.hq_registration_mode != "agent":
+                raise feature_state.StateError("registration handler requires explicit HQ agent mode")
+            if _is_paused(root):
+                return
+            changed = _integrity_problem(feature_state.main_root(root), cfg, baseline)
+            if changed is not None:
+                _protected_stop(root, changed, emit_fn)
+                return
+            hq.registration_only(feature_state.main_root(root), action.inbox_id)
+            print("watch-inbox: registration-only evidence reported; no engineering call launched", flush=True)
+        elif action.kind == "start":
             finish(drive_feature(root, cfg, run, watch_runner.START_PROMPT(action.inbox_id), now=now,
                                  inbox_id=action.inbox_id, emit_fn=emit_fn, sleep=sleep, baseline=baseline))
         elif action.kind == "resume":
@@ -897,7 +931,7 @@ def make_handler(root: Path, cfg: WatchConfig, runner: Runner | None = None, *,
             import feature_steps
             feature_inbox.sync_replies(feature_state.main_root(root), feature_steps.answer)
         elif action.kind == "invalid":
-            console_inbox.update_status(action.inbox_id, "needs_info", role="manager", note=INVALID_NOTE)
+            console_inbox.update_status(action.inbox_id, "needs_info", role="manager", note=INVALID_NOTE, **({"capable": True} if cfg.hq_registration_mode == "agent" else {}))
         else:
             raise ValueError(f"unknown action {action.kind!r}")
 

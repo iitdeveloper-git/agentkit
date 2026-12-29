@@ -28,10 +28,15 @@ def require_terminal(what: str) -> None:
         raise fs.StateError(f"'{what}' is for the owner: run it yourself in a terminal")
 
 
-def claim_from_inbox(wanted: str, hq_required: bool = False) -> dict:
+def claim_from_inbox(wanted: str, hq_required: bool = False, *, agent_mode: bool = False, root: Path | None = None) -> dict:
     """Pick a queued Console inbox item (the oldest, or the named one) and claim it."""
     try:
-        queued = console_inbox.list_inbox("queued")
+        if agent_mode and not hq_required:
+            raise fs.StateError("agent registration mode requires HQ verification")
+        if agent_mode:
+            hq.local_adapter(root or Path.cwd())
+        kwargs = {"capable": True} if agent_mode else {}
+        queued = console_inbox.list_inbox("queued", **kwargs)
         queued.sort(key=lambda i: str(i.get("created_at") or ""))
         if wanted:
             queued = [i for i in queued if str(i.get("inbox_id")) == wanted]
@@ -41,18 +46,23 @@ def claim_from_inbox(wanted: str, hq_required: bool = False) -> dict:
             return {}
         if hq_required:
             if wanted:
-                hq.registration(queued[0], inbox_id=wanted, status="queued")
+                hq.registration(queued[0], inbox_id=wanted, status="queued", agent_mode=agent_mode)
             else:
-                queued = [i for i in queued if hq.eligible(i)]
+                queued = [i for i in queued if hq.eligible(i, agent_mode=agent_mode)]
                 if not queued:
                     raise fs.StateError("no queued requirements have an eligible HQ registration")
         item = queued[0]
         if not str(item.get("requirement") or item.get("title") or "").strip():
             raise fs.StateError(f"inbox item {item.get('inbox_id')} has no text")
-        claimed = console_inbox.claim_item(str(item["inbox_id"]))
+        if agent_mode:
+            identity = hq.registration(item, inbox_id=str(item["inbox_id"]), status="queued", agent_mode=True)
+            hq.verify_local(root or Path.cwd(), identity, phase="start")
+        claimed = console_inbox.claim_item(str(item["inbox_id"]), **kwargs)
         if hq_required:
-            identity = hq.registration(item, inbox_id=str(item["inbox_id"]), status="queued")
-            hq.registration(claimed, inbox_id=str(item["inbox_id"]), status="in_progress", expected=identity)
+            identity = hq.registration(item, inbox_id=str(item["inbox_id"]), status="queued", agent_mode=agent_mode)
+            hq.registration(claimed, inbox_id=str(item["inbox_id"]), status="in_progress", expected=identity, agent_mode=agent_mode)
+            if agent_mode:
+                hq.verify_local(root or Path.cwd(), identity, phase="start")
             if not str(claimed.get("requirement") or claimed.get("title") or "").strip():
                 raise fs.StateError("claimed HQ requirement has no text; owner must reconcile")
             return claimed  # authoritative claim, not the earlier list
@@ -68,12 +78,13 @@ def cmd_new(root: Path, args: argparse.Namespace) -> None:
     if args.from_inbox is not None:
         if args.request.strip():
             raise fs.StateError("give either the request text or --from-inbox, not both")
-        item = claim_from_inbox(args.from_inbox.strip(), cfg.hq_required)
+        agent_mode = cfg.hq_registration_mode == "agent"
+        item = claim_from_inbox(args.from_inbox.strip(), cfg.hq_required, agent_mode=agent_mode, root=root)
         if not item:
             print("no queued requirements in the Console inbox")
             return
         text = str(item.get("requirement") or item.get("title")).strip()
-        identity = hq.registration(item, inbox_id=str(item["inbox_id"]), status="in_progress") if cfg.hq_required else None
+        identity = hq.registration(item, inbox_id=str(item["inbox_id"]), status="in_progress", agent_mode=agent_mode) if cfg.hq_required else None
         try:
             print(fs.create_feature(root, text, inbox_id=str(item["inbox_id"]), hq_registration=identity))
         except Exception:
@@ -91,6 +102,64 @@ def cmd_new(root: Path, args: argparse.Namespace) -> None:
     if not request:
         raise fs.StateError("the request is empty")
     print(fs.create_feature(root, request))
+
+
+def cmd_register(root: Path, args: argparse.Namespace) -> None:
+    if load_config(root).hq_registration_mode != "agent":
+        raise fs.StateError("registration-only handoff requires hq.required:true and hq.registration_mode: agent")
+    try:
+        if args.list:
+            print(json.dumps([hq.registration_request(item, inbox_id=item["inbox_id"])
+                              for item in console_inbox.list_registration()], indent=2))
+            return
+        if args.report_file:
+            if args.inbox_id:
+                raise fs.StateError("provide the leased receipt file without an extra inbox ID")
+            # Interactive plugin sessions may report what their connectors read.
+            # This is informational, not an execution authorization. The actual
+            # execution gate always uses the separately configured adapter.
+            payload = json.loads(Path(args.report_file).read_text(encoding="utf-8"))
+            if not isinstance(payload, dict) or not isinstance(payload.get("report"), dict):
+                raise fs.StateError("registration report file must contain inbox_id, lease_id, request and report")
+            inbox_id = hq._identifier(payload.get("inbox_id"), "inbox ID")
+            lease_id = hq.lease_identifier(payload.get("lease_id"))
+            request = payload.get("request")
+            if not isinstance(request, dict) or request.get("request_id") != inbox_id:
+                raise fs.StateError("registration report request identity is missing")
+            record = payload["report"]
+            if record.get("registration_status") == "failed":
+                # An interactive connector denial or partial registration is
+                # recorded as blocked, without inventing any source evidence.
+                if request.get("placement") not in ("backlog", "current", "future"):
+                    raise fs.StateError("registration report placement is invalid")
+                report = {"registration_status": "failed", "placement": request["placement"],
+                          "sprint_id": request.get("requested_sprint_id", ""), "ready": False, "verified": False}
+            else:
+                report = hq._reported_evidence(request, record)
+            response = console_inbox.report_registration(inbox_id, {"lease_id": lease_id, **report})
+        else:
+            inbox_id = args.inbox_id
+            if not inbox_id:
+                if args.claim_only:
+                    raise fs.StateError("provide the authenticated registration request ID for --claim-only")
+                items = console_inbox.list_registration()
+                if not items:
+                    print("no pending registration-only requests")
+                    return
+                inbox_id = items[0]["inbox_id"]
+            inbox_id = hq._identifier(inbox_id, "inbox ID")
+            if args.claim_only:
+                request, lease_id = hq.acquire_registration(inbox_id)
+                print(json.dumps({"inbox_id": inbox_id, "request": request, "lease_id": lease_id}, indent=2))
+                return
+            response = hq.registration_only(root, inbox_id)
+        if response.get("status") != "ok":
+            raise fs.StateError("HQ registration was not accepted; reconcile with owner")
+        print("registration evidence recorded; no engineering work started")
+    except (OSError, ValueError, urllib.error.URLError, RuntimeError, KeyError) as exc:
+        if isinstance(exc, fs.StateError):
+            raise
+        raise fs.StateError("HQ registration unavailable; use authorized local connectors to reconcile") from None
 
 
 def cmd_status(root: Path, args: argparse.Namespace) -> None:
@@ -150,6 +219,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--from-inbox", nargs="?", const="", default=None, metavar="ID",
                    help="claim a Console inbox requirement (the oldest queued, or ID) instead of typing one")
     p.set_defaults(func=cmd_new)
+    p = sub.add_parser("register", help="registration-only Console handoff; never starts engineering")
+    p.add_argument("inbox_id", nargs="?", default="")
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument("--list", action="store_true", help="list registration-only requests")
+    modes.add_argument("--claim-only", action="store_true", help="acquire lease for authorized interactive AI session")
+    modes.add_argument("--report-file", help="submit connector evidence, not execution permission")
+    p.set_defaults(func=cmd_register)
     p = sub.add_parser("status", help="list features and tasks")
     p.add_argument("--json", action="store_true", help="print every feature's state as one JSON list")
     p.set_defaults(func=cmd_status)
@@ -189,6 +265,8 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as exc:
                 print(f"warning: Console inbox reply check skipped ({exc})", file=sys.stderr)
         args.func(root, args)
+        if args.command == "register":
+            return 0  # registration-only; never sync other tasks implicitly
     except (ConfigError, fs.StateError, steps.Rejected) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

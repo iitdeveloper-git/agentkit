@@ -12,6 +12,8 @@ from pathlib import Path
 
 import console_inbox
 import feature_state as fs
+import feature_hq as hq
+from feature_config import parse_yaml_subset, read_hq_required
 from telemetry_outbox import redact
 
 MAX_NOTE = 500
@@ -49,6 +51,9 @@ def post_status(root: Path, state: dict) -> bool:
         return False  # no Console here: say nothing, the post waits for one
     status, role, note = want
     try:
+        config = root / "ecosystem.yaml"
+        if config.exists() and read_hq_required(parse_yaml_subset(config.read_text(encoding="utf-8"))):
+            hq.verify_state(state)
         console_inbox.update_status(state["inbox_id"], status, role=role, note=redact(note)[:MAX_NOTE])
         with fs.locked(root):
             fresh = fs.load_feature(root, state["id"])

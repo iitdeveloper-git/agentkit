@@ -15,6 +15,7 @@ from feature_config import Config, load_config
 import feature_git as fg
 import feature_records as records
 import feature_state as fs
+import feature_hq as hq
 
 CLAIM_SECONDS = 120 * 60
 
@@ -246,6 +247,8 @@ def feature_jobs(root: Path, cfg: Config, state: dict, free_builders: int) -> li
     stage = state["stage"]
     if state["status"] != "running":
         return []
+    if cfg.hq_required:
+        hq.verify_state(state)
     if stage == "build":
         return check_jobs(root, cfg, state) + build_jobs(root, cfg, state, free_builders)
     if stage not in STAGE_ROLES:
@@ -273,6 +276,14 @@ def ready_jobs(root: Path, resume: bool = False) -> list[dict]:
         states = fs.all_features(root)
         if resume:
             for state in states:
+                if cfg.hq_required:
+                    if state["status"] != "running":
+                        continue
+                    try:
+                        hq.verify_state(state)
+                    except fs.StateError as exc:
+                        print(f"warning: {state['id']}: {exc}", file=sys.stderr)
+                        continue
                 state["claims"] = {}
                 fs.save_feature(root, state)
         building = sum(1 for s in states for job_id in s["claims"] if job_id.endswith(":build") and claimed(s, job_id))
@@ -327,6 +338,8 @@ def _current(root: Path, job_id: str, claim: str) -> tuple[dict, dict]:
     if state["status"] != "running" or wanted != task["stage"] or (name == "security" and task["risk"] != "High"):
         raise Rejected(f"{job_id} is not the current step of {tid}")
     check_claim(state, job_id, claim)
+    if load_config(root).hq_required:
+        hq.verify_state(state)
     return state, task
 
 
@@ -463,7 +476,16 @@ def try_merge(root: Path, cfg: Config, tid: str) -> None:
         if state["status"] != "running" or task["stage"] != "merge":
             return
         try:
-            _merge_step(root, cfg, state, tid)
+            if cfg.hq_required:
+                hq.verify_state(state)
+                # Existing Console registration verifies task eligibility, not founder approval
+                # of this particular tested commit. Never infer publication approval from a
+                # terminal prompt or auto-merge level. A founder-reviewed merge/reconciliation
+                # path may be enabled only with a separate authoritative approval contract.
+                task.update(stage="waiting-owner", note="HQ mode: tested change awaits founder review; engine merge disabled")
+                records.move_task(root, tid, "waiting-owner")
+            else:
+                _merge_step(root, cfg, state, tid)
         except (fg.MergeBlocked, fs.StateError) as exc:
             task["note"] = str(exc)
         with fs.locked(root):
@@ -480,6 +502,8 @@ def try_merge(root: Path, cfg: Config, tid: str) -> None:
 def approve(root: Path, tid: str) -> None:
     """Owner approval of one commit. The CLI only allows this from a terminal."""
     cfg = load_config(root)
+    if cfg.hq_required:
+        raise Rejected("HQ mode cannot treat a terminal owner command as a verified founder approval; engine merge disabled")
     with fs.locked(root):
         state = find_task(root, tid)
         task = state["tasks"][tid]
@@ -496,6 +520,8 @@ def retry(root: Path, tid: str) -> None:
     """Owner: give a task that used up its tries another round. The CLI only allows this from a terminal."""
     with fs.locked(root):
         state = find_task(root, tid)
+        if load_config(root).hq_required:
+            hq.verify_state(state)
         if state["status"] != "stopped":
             raise Rejected(f"{tid} belongs to a feature that is not stopped")
         task = state["tasks"][tid]
@@ -524,6 +550,8 @@ def submit(root: Path, job_id: str, claim: str, result: object) -> None:
         if role not in stage_roles(cfg, stage) or job_key(stage, role) != key:
             raise Rejected(f"{job_id} is not a job of this project")
         check_claim(state, job_id, claim)
+        if cfg.hq_required:
+            hq.verify_state(state)
         checked = validate(root, stage, role, result)
         if stage == "plan":
             _create_tasks(root, state, checked["tasks"])
@@ -544,6 +572,8 @@ def answer(root: Path, fid: str, text: str) -> None:
     load_config(root)
     with fs.locked(root):
         state = fs.load_feature(root, fid)
+        if load_config(root).hq_required:
+            hq.verify_state(state)
         if state["status"] != "waiting-ceo":
             raise Rejected(f"{fid} is not waiting for an answer")
         state["answers"].append(text)
@@ -559,6 +589,8 @@ def override(root: Path, fid: str, reason: str) -> None:
     """CEO overrules a PM verdict. The CLI only allows this from a terminal."""
     with fs.locked(root):
         state = fs.load_feature(root, fid)
+        if load_config(root).hq_required:
+            hq.verify_state(state)
         verdict = state["results"].get("decision", {}).get("verdict")
         if state["stage"] != "decision" or verdict in (None, "BUILD"):
             raise Rejected(f"{fid} has no refusal to overrule")

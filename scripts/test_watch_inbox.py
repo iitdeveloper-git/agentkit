@@ -847,6 +847,39 @@ class WatchDecisionTests(unittest.TestCase):
         fs.create_feature(repo, "x", "i1")
         self.assertEqual(wi.next_action(repo, self.cfg, 1.0, self.TODAY).kind, "resume")
 
+    def test_hq_watch_only_selects_registered_active_sprint(self) -> None:
+        repo = self._repo()
+        cfg = wi.WatchConfig(enabled=True, hq_required=True)
+        registration = {"jira_key": "DEMO-1", "task_id": "WORK-1", "sprint_id": 7, "placement": "current",
+                        "dispatch_allowed": True, "registration_status": "registered"}
+        items = [
+            {"inbox_id": "old", "status": "queued", "created_at": "1"},
+            {"inbox_id": "future", "status": "queued", "created_at": "2",
+             "hq_registration": {**registration, "placement": "future"}},
+            {"inbox_id": "ready", "status": "queued", "created_at": "3", "hq_registration": registration},
+        ]
+        with mock.patch.object(wi.console_inbox, "list_inbox", return_value=items):
+            self.assertEqual(wi.next_action(repo, cfg, 1.0, self.TODAY).inbox_id, "ready")
+        with mock.patch.object(wi.console_inbox, "list_inbox", return_value=items[:2]):
+            self.assertEqual(wi.next_action(repo, cfg, 1.0, self.TODAY).kind, "idle")
+
+    def test_hq_watch_resume_refuses_changed_or_missing_registration(self) -> None:
+        repo = self._repo()
+        cfg = wi.WatchConfig(enabled=True, hq_required=True)
+        registration = {"jira_key": "DEMO-1", "task_id": "WORK-1", "sprint_id": "7"}
+        fid = fs.create_feature(repo, "requirement", "i1", hq_registration=registration)
+        with mock.patch.object(wi.console_inbox, "get_item", return_value=None):
+            self.assertEqual(wi.next_action(repo, cfg, 1.0, self.TODAY).kind, "idle")
+        item = {"inbox_id": "i1", "status": "in_progress",
+                "hq_registration": {**registration, "placement": "current", "dispatch_allowed": True,
+                                    "registration_status": "registered"}}
+        with mock.patch.object(wi.console_inbox, "get_item", return_value=item):
+            a = wi.next_action(repo, cfg, 1.0, self.TODAY)
+            self.assertEqual((a.kind, a.feature_id), ("resume", fid))
+        item["hq_registration"]["task_id"] = "WORK-2"
+        with mock.patch.object(wi.console_inbox, "get_item", return_value=item):
+            self.assertEqual(wi.next_action(repo, cfg, 1.0, self.TODAY).kind, "idle")
+
     def test_oldest_queued_first(self) -> None:
         repo = self._repo()
         with wf.FakeConsole() as con, con.patch_env():
@@ -1448,6 +1481,15 @@ class WatchDriveTests(unittest.TestCase):
         return ws.load(self.repo)
 
     # -- continuation loop
+    def test_hq_watcher_rechecks_before_reserving_spend_or_launching(self) -> None:
+        cfg = wi.WatchConfig(enabled=True, allowed_tools=self.TOOLS, hq_required=True)
+        with wf.FakeConsole() as con, con.patch_env():
+            con.queue("a1", "not registered")
+            self.assertEqual(self._drive(self._runner([]), cfg=cfg), "paused")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self._state()["spend_usd"], 0.0)
+        self.assertIsNone(self._state().get("in_flight"))
+
     def test_feature_needing_three_calls_finishes_via_loop(self) -> None:
         fake = self._fake_claude([
             {"cost": 0.5, "effects": [{"set_feature": {"id": "FEAT-001", "inbox_id": "a1", "status": "running"}}]},

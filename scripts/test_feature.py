@@ -690,6 +690,7 @@ class FakeConsole:
         self.posts: list[tuple[str, str, str, str]] = []  # inbox id, status, role, note
         self.fail_status = False
         self.conflicts: set[str] = set()
+        self.claim_response: dict | None = None
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -718,7 +719,7 @@ class FakeConsole:
                     if item["inbox_id"] in outer.conflicts or item["status"] != "queued":
                         return self.reply(409, {"detail": "already claimed"})
                     item["status"] = "in_progress"
-                    return self.reply(200, {"item": item})
+                    return self.reply(200, {"item": outer.claim_response if outer.claim_response is not None else item})
                 if outer.fail_status:
                     return self.reply(500, {})
                 outer.posts.append((parts[3], body["status"], body.get("role", ""), body.get("note", "")))
@@ -893,6 +894,116 @@ class InboxLink(Repo):
         self.assertEqual(st["answers"], ["Use SendGrid and SES"])
         self.assertEqual(st["last_console_reply"], "Use SendGrid and SES")
         self.assertTrue(len(self.jobs()) > 0)
+
+
+class HQRegistration(Repo):
+    features = InboxLink.features
+    def setUp(self) -> None:
+        super().setUp()
+        self.console = FakeConsole()
+        self.addCleanup(self.console.stop)
+        self.env.update(AGENTKIT_CONSOLE_URL=self.console.url, AGENTKIT_INGEST_TOKEN="tok")
+        self.console.add("i-new", "Newer request", "2026-12-13T10:00:00Z")
+        self.console.add("i-old", "Old request", "2026-12-12T10:00:00Z")
+        self.configure(("required: false", "required: true"))
+        self.registration = {"jira_key": "DEMO-10", "task_id": "WORK-10", "placement": "current",
+                             "sprint_id": 5, "registration_status": "registered", "dispatch_allowed": True}
+
+    def allow(self, iid="i-old", **changes):
+        self.console.items[iid]["hq_registration"] = {**self.registration, **changes}
+
+    def test_hq_direct_feature_start_refused(self):
+        res = self.run_cli("new", "not registered")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("HQ mode", res.stderr)
+        self.assertEqual(self.features(), [])
+
+    def test_hq_missing_registration_refused(self):
+        res = self.run_cli("new", "--from-inbox", "i-old")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.features(), [])
+        self.assertFalse(any("claim" in path for method, path in self.console.requests if method == "POST"))
+
+    def test_hq_noneligible_registrations_refused(self):
+        for changes in ({"placement": "backlog"}, {"placement": "future"}, {"dispatch_allowed": False},
+                        {"dispatch_allowed": "true"}, {"registration_status": "pending"},
+                        {"registration_status": "failed"}, {"jira_key": "bad"}, {"task_id": ""},
+                        {"sprint_id": None}):
+            with self.subTest(changes=changes):
+                self.allow(**changes)
+                self.assertNotEqual(self.run_cli("new", "--from-inbox", "i-old").returncode, 0)
+        self.assertEqual(self.features(), [])
+
+    def test_hq_authoritative_claim_must_match_and_be_eligible(self):
+        self.allow()
+        self.console.claim_response = {**self.console.items["i-old"], "status": "in_progress",
+                                       "hq_registration": {**self.registration, "task_id": "WORK-99"}}
+        res = self.run_cli("new", "--from-inbox", "i-old")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("changed", res.stderr)
+        self.assertEqual(self.features(), [])
+
+    def test_hq_success_uses_authoritative_claim_and_revalidates(self):
+        self.allow()
+        self.console.claim_response = {**self.console.items["i-old"], "status": "in_progress",
+                                       "requirement": "Validated request"}
+        self.cli("new", "--from-inbox", "i-old")
+        self.assertEqual(self.state()["request"], "Validated request")
+        self.assertEqual(self.state()["hq_registration"], {"jira_key": "DEMO-10", "task_id": "WORK-10", "sprint_id": "5"})
+        job = self.jobs()[0]
+        self.allow(dispatch_allowed=False)
+        res = self.submit(job, INTAKE)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("not eligible", res.stderr)
+        self.assertEqual(self.state()["stage"], "intake")
+        self.assertEqual(json.loads(self.cli("next")), [])
+
+    def test_hq_expired_or_missing_claim_blocks_resume_without_clearing_claims(self):
+        self.allow()
+        self.cli("new", "--from-inbox", "i-old")
+        job = self.jobs()[0]
+        self.console.items["i-old"]["status"] = "queued"
+        self.assertEqual(json.loads(self.cli("next", "--resume")), [])
+        self.assertIn(job["id"], self.state()["claims"])
+
+    def test_hq_standalone_legacy_feature_cannot_resume(self):
+        self.configure()
+        self.cli("new", "old request")
+        self.configure(("required: false", "required: true"))
+        self.assertEqual(json.loads(self.cli("next")), [])
+
+    def test_hq_duplicate_mapping_is_refused_even_after_claim(self):
+        self.allow()
+        self.cli("new", "--from-inbox", "i-old")
+        self.allow("i-new")
+        res = self.run_cli("new", "--from-inbox", "i-new")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("already has a local feature", res.stderr)
+        self.assertEqual(len(self.features()), 1)
+
+    def test_hq_tested_change_waits_for_founder_without_merge(self):
+        self.allow()
+        self.cli("new", "--from-inbox", "i-old")
+        self.ok(self.jobs()[0], INTAKE)
+        for job in self.jobs():
+            self.ok(job, RESEARCH)
+        self.ok(self.jobs()[0], BUILD_IT)
+        (self.root / "docs").mkdir(exist_ok=True)
+        (self.root / "docs" / "spec.md").write_text("# spec")
+        for job in self.jobs():
+            self.ok(job, DESIGN if job["role"] == "architect" else {"findings": "none blocking"})
+        self.ok(self.jobs()[0], {"tasks": [task("feature")]})
+        self.finish()
+        self.assertEqual(self.stage(), "waiting-owner")
+        self.assertNotIn("a.txt", self.dev_files())
+        self.assertEqual(self.jobs(), [])
+
+    def test_hq_bad_config_fails_closed(self):
+        self.configure(("required: false", "required: nope"))
+        res = self.run_cli("new", "local")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("hq.required", res.stderr)
+
 
 
 class Scaffold(Repo):

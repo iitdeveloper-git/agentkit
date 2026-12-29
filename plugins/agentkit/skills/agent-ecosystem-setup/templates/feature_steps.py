@@ -247,8 +247,8 @@ def feature_jobs(root: Path, cfg: Config, state: dict, free_builders: int) -> li
     stage = state["stage"]
     if state["status"] != "running":
         return []
-    if cfg.hq_required:
-        hq.verify_state(state)
+    if cfg.hq_required or hq.is_agent_state(state):
+        hq.verify_state(state, root, agent_mode=load_config(root).hq_registration_mode == "agent")
     if stage == "build":
         return check_jobs(root, cfg, state) + build_jobs(root, cfg, state, free_builders)
     if stage not in STAGE_ROLES:
@@ -276,11 +276,11 @@ def ready_jobs(root: Path, resume: bool = False) -> list[dict]:
         states = fs.all_features(root)
         if resume:
             for state in states:
-                if cfg.hq_required:
+                if cfg.hq_required or hq.is_agent_state(state):
                     if state["status"] != "running":
                         continue
                     try:
-                        hq.verify_state(state)
+                        hq.verify_state(state, root, agent_mode=load_config(root).hq_registration_mode == "agent")
                     except fs.StateError as exc:
                         print(f"warning: {state['id']}: {exc}", file=sys.stderr)
                         continue
@@ -338,8 +338,8 @@ def _current(root: Path, job_id: str, claim: str) -> tuple[dict, dict]:
     if state["status"] != "running" or wanted != task["stage"] or (name == "security" and task["risk"] != "High"):
         raise Rejected(f"{job_id} is not the current step of {tid}")
     check_claim(state, job_id, claim)
-    if load_config(root).hq_required:
-        hq.verify_state(state)
+    if load_config(root).hq_required or hq.is_agent_state(state):
+        hq.verify_state(state, root, agent_mode=load_config(root).hq_registration_mode == "agent")
     return state, task
 
 
@@ -476,8 +476,8 @@ def try_merge(root: Path, cfg: Config, tid: str) -> None:
         if state["status"] != "running" or task["stage"] != "merge":
             return
         try:
-            if cfg.hq_required:
-                hq.verify_state(state)
+            if cfg.hq_required or hq.is_agent_state(state):
+                hq.verify_state(state, root, agent_mode=load_config(root).hq_registration_mode == "agent")
                 # Existing Console registration verifies task eligibility, not founder approval
                 # of this particular tested commit. Never infer publication approval from a
                 # terminal prompt or auto-merge level. A founder-reviewed merge/reconciliation
@@ -506,6 +506,8 @@ def approve(root: Path, tid: str) -> None:
         raise Rejected("HQ mode cannot treat a terminal owner command as a verified founder approval; engine merge disabled")
     with fs.locked(root):
         state = find_task(root, tid)
+        if hq.is_agent_state(state):
+            raise Rejected("HQ agent mode requires verified founder approval; engine merge disabled")
         task = state["tasks"][tid]
         if state["status"] != "running" or task["stage"] != "waiting-owner":
             raise Rejected(f"{tid} is not waiting for approval")
@@ -520,8 +522,8 @@ def retry(root: Path, tid: str) -> None:
     """Owner: give a task that used up its tries another round. The CLI only allows this from a terminal."""
     with fs.locked(root):
         state = find_task(root, tid)
-        if load_config(root).hq_required:
-            hq.verify_state(state)
+        if load_config(root).hq_required or hq.is_agent_state(state):
+            hq.verify_state(state, root, agent_mode=load_config(root).hq_registration_mode == "agent")
         if state["status"] != "stopped":
             raise Rejected(f"{tid} belongs to a feature that is not stopped")
         task = state["tasks"][tid]
@@ -550,8 +552,8 @@ def submit(root: Path, job_id: str, claim: str, result: object) -> None:
         if role not in stage_roles(cfg, stage) or job_key(stage, role) != key:
             raise Rejected(f"{job_id} is not a job of this project")
         check_claim(state, job_id, claim)
-        if cfg.hq_required:
-            hq.verify_state(state)
+        if cfg.hq_required or hq.is_agent_state(state):
+            hq.verify_state(state, root, agent_mode=load_config(root).hq_registration_mode == "agent")
         checked = validate(root, stage, role, result)
         if stage == "plan":
             _create_tasks(root, state, checked["tasks"])
@@ -572,8 +574,8 @@ def answer(root: Path, fid: str, text: str) -> None:
     load_config(root)
     with fs.locked(root):
         state = fs.load_feature(root, fid)
-        if load_config(root).hq_required:
-            hq.verify_state(state)
+        if load_config(root).hq_required or hq.is_agent_state(state):
+            hq.verify_state(state, root, agent_mode=load_config(root).hq_registration_mode == "agent")
         if state["status"] != "waiting-ceo":
             raise Rejected(f"{fid} is not waiting for an answer")
         state["answers"].append(text)
@@ -589,8 +591,8 @@ def override(root: Path, fid: str, reason: str) -> None:
     """CEO overrules a PM verdict. The CLI only allows this from a terminal."""
     with fs.locked(root):
         state = fs.load_feature(root, fid)
-        if load_config(root).hq_required:
-            hq.verify_state(state)
+        if load_config(root).hq_required or hq.is_agent_state(state):
+            hq.verify_state(state, root, agent_mode=load_config(root).hq_registration_mode == "agent")
         verdict = state["results"].get("decision", {}).get("verdict")
         if state["stage"] != "decision" or verdict in (None, "BUILD"):
             raise Rejected(f"{fid} has no refusal to overrule")

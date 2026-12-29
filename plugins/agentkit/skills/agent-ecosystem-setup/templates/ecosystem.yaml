@@ -87,6 +87,7 @@ guardrails:
 # starts are allowed; only a registered, eligible, current sprint Console claim.
 hq:
   required: false
+  registration_mode: console  # console | agent (agent requires local trusted connector adapter)
 
 autonomy:
   level: C                    # C -> B needs owner approval; A = everything manual

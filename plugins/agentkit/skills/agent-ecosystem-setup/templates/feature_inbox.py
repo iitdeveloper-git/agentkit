@@ -13,7 +13,7 @@ from pathlib import Path
 import console_inbox
 import feature_state as fs
 import feature_hq as hq
-from feature_config import parse_yaml_subset, read_hq_required
+from feature_config import parse_yaml_subset, read_hq_required, read_hq_registration_mode
 from telemetry_outbox import redact
 
 MAX_NOTE = 500
@@ -52,9 +52,14 @@ def post_status(root: Path, state: dict) -> bool:
     status, role, note = want
     try:
         config = root / "ecosystem.yaml"
-        if config.exists() and read_hq_required(parse_yaml_subset(config.read_text(encoding="utf-8"))):
-            hq.verify_state(state)
-        console_inbox.update_status(state["inbox_id"], status, role=role, note=redact(note)[:MAX_NOTE])
+        if not config.exists() and hq.is_agent_state(state):
+            raise fs.StateError("HQ policy missing; stop agent-mode reporting")
+        if config.exists():
+            data = parse_yaml_subset(config.read_text(encoding="utf-8"))
+            if read_hq_required(data) or hq.is_agent_state(state):
+                hq.verify_state(state, root, agent_mode=read_hq_registration_mode(data) == "agent")
+        console_inbox.update_status(state["inbox_id"], status, role=role, note=redact(note)[:MAX_NOTE],
+                                   **({"capable": True} if hq.is_agent_state(state) else {}))
         with fs.locked(root):
             fresh = fs.load_feature(root, state["id"])
             fresh["posted"] = status
@@ -69,7 +74,8 @@ def pull_reply(state: dict) -> str | None:
     """Return a new CEO reply from the Console inbox if this waiting-ceo feature was answered in the UI."""
     if state.get("status") != "waiting-ceo" or not state.get("inbox_id") or not configured():
         return None
-    item = console_inbox.get_item(str(state["inbox_id"]), status="in_progress")
+    item = console_inbox.get_item(str(state["inbox_id"]), status="in_progress",
+                                  **({"capable": True} if hq.is_agent_state(state) else {}))
     if not item:
         return None
     note = str(item.get("status_note") or "").strip()
